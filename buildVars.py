@@ -38,26 +38,33 @@ Features:
         # CHANGELOG-START
         """### New Features and Improvements
 
-* Added a **Voice profile** setting that lets you select an NVDA configuration profile for incoming live chat messages. Chat uses the selected profile's synthesizer, voice, rate, pitch, and volume, while NVDA's regular speech remains unchanged. A separate synthesizer runs alongside NVDA, allowing chat to use a different synthesizer (such as SAPI 5) without being interrupted by key presses or NVDA speech. Available when **Automatically speak incoming live chat** is enabled. Suggested by @MichalSuchy (#13).
-* Added configurable sound alerts for Super Chats, Super Stickers, and new member events. Each event type can have its own alert sound, selected from the `.wav` files in the add-on's `sounds` folder. Alerts work independently of automatic chat speech.
-* New member events now appear in the live chat window and exported chat. Super Chats, Super Stickers, and new member events are prioritized over regular messages and are no longer skipped during periods of heavy chat activity.
-* Added a connection announcement when starting to monitor a live stream, replacing the progress sound as the only indication that the add-on is connecting to live chat.
-* Search results can now be filtered by content type (videos, channels, or playlists), duration, upload date, and sort order. Filters can be combined.
-* Search History now saves the filters used for each search, allowing **Search Again** to reproduce the same filtered results.
-* Selecting a channel or playlist in search results now correctly opens, copies, and expands it instead of treating it as a video.
-* Added a **Within channel** option to the search dialog for searching videos from a specific channel. Channel names are suggested from Search History, Favorite Channels, and Subscribed Channels. If the entered name doesn't match any suggestions, the add-on looks up the channel on YouTube and asks you to confirm the intended channel.
-* Checkbox lists in the settings dialog and Manage Subscriptions now automatically select their first item.
-* Added Vietnamese (`vi`) interface translation and documentation, contributed by @ninhhoang205.
+* Choose the category when adding a video to **Favorite Videos** or the **Watch List**. A dialog asks which category to use (the last used one is preselected). Tick **Do not ask again** to always add to the main list, as before; the question can be turned back on with a new checkbox in the settings. Nothing is asked when you have no categories.
+* Live chat: when automatic reading is off, an alert sound (Super Chat, Super Sticker, new member) is now followed by the message that triggered it, read in the chosen voice profile. The **Voice profile** setting is available when automatic reading or any alert sound is enabled.
+* Live chat: the window can now hold up to 200,000 messages (default 50,000, previously 5,000 with a maximum of 20,000).
+* All large lists (live chat, comments, chat replay, favorites, feed, search results) are now virtual lists, so they open and scroll quickly with thousands of items.
+* A list cell with more than 511 characters now ends with "(more...)". Read the full text in the read-only box beside the list.
+* **NVDA+End** (NVDA+Shift+End with the laptop layout) on a row of any list reports the position of the row, for example "23 of 67".
+* The Subscription Feed refreshes in place when a background update finishes: no flicker, no repeated reading of the focused row, and each tab keeps the focus on the same video (or the next one if it was marked as seen). It only rebuilds its tabs when the categories change.
+* NVDA no longer reads the focused row again when the live chat list receives new messages.
+* Cookies: the cookie method now offers **Firefox (all containers)** and **Firefox (cookies outside containers only)**. Use the second one if you have several Firefox containers with YouTube cookies and sign-in fails. A new **Verify cookies** button in the settings checks that cookies can be read and that YouTube sign-in cookies are present.
+* Video info, comments, chapters and similar commands are much faster: they no longer prepare YouTube's download formats. Downloads and subtitle downloads still do, using the bundled QuickJS runtime.
+* yt-dlp warnings are now written to the NVDA log (each distinct warning once per session), so problems such as a missing JavaScript runtime are visible.
+* The Subscription Feed update reuses one yt-dlp session for the whole run instead of one per channel and content type.
+* The add-on no longer tracks the current page URL on every focus change; the URL is read only when a command needs it. This removes a hook that was shared with BrowserNav.
 
 ### Bug Fixes
 
-* Pressing **L** on a stream that is already being monitored now opens its live chat window without restarting the monitoring session.
-* When switching to a different live stream while monitoring another, the add-on now asks for confirmation, offers to save the chat being replaced, and fully replaces the existing session. Previously, the old session could continue running alongside the new one, resulting in duplicate or mixed messages.
-* Fixed URLs without a scheme (e.g. `youtube.com/watch?v=...` or `youtu.be/...`) failing across commands and **Add from clipboard** actions that read URLs from the clipboard. These URLs are now handled correctly even without an `https://` prefix.
+* Fixed browser cookies never being used: the option was passed to yt-dlp under the wrong name, and yt-dlp could not see sqlite3 because it was imported before the library folders were set up. Chrome, Edge, Opera, Brave and Vivaldi were removed from the options, since their cookies cannot be read.
+* Fixed an error when pressing Alt with some keys in the live chat window, and Ctrl+W now closes that window.
+* Fixed Search History: after filtering, **Search Again** and **Remove** acted on the wrong entry.
+* Fixed the log messages of a failed feed update, search and "clear all videos", which lost their error details, and a database connection left open when there were no subscribed channels.
+* Fixed adding a video to a category other than the one shown moving the focus to an unrelated row.
+* The hard-coded browser User-Agent was removed; yt-dlp now uses its own.
 
 ### Dependencies
 
-* Updated yt-dlp to 2026.10.26."""
+* Updated yt-dlp to 2026.11.23.
+* Added yt-dlp-ejs 0.8.0 and the QuickJS runtime so YouTube formats can be prepared for downloads."""
         # CHANGELOG-END
     ),
 }
