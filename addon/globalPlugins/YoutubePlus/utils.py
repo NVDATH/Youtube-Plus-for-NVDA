@@ -7,7 +7,6 @@
 import time
 import functools
 import logging
-import types
 import itertools
 import base64
 import urllib.parse
@@ -16,7 +15,6 @@ import controlTypes
 import winUser
 import IAccessibleHandler
 import NVDAObjects.IAccessible
-import core
 import yt_dlp.utils
 from socket import timeout as TimeoutError
 
@@ -52,15 +50,6 @@ def retry_on_network_error(retries=3, delay=5):
                         raise e
         return wrapper
     return decorator
-
-def executeAsynchronously(gen):
-    if not isinstance(gen, types.GeneratorType):
-        raise Exception("Generator function required")
-    try:
-        value = gen.__next__()
-    except StopIteration:
-        return
-    core.callLater(value, executeAsynchronously, gen)
 
 def getIA2Document(textInfo=None):
     focus = api.getFocusObject()

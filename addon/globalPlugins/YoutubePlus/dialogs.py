@@ -8,6 +8,7 @@
 
 import wx
 import wx.lib.mixins.listctrl as listmix
+import wx.lib.newevent
 import ui
 import gui
 import config
@@ -48,7 +49,8 @@ confspec = {
     "alertSuperSticker": "boolean(default=True)",
     "alertMembership": "boolean(default=True)",
     "refreshInteval": "integer(default=5, min=1, max=60)",
-    "messageLimit": "integer(default=5000, min=100, max=20000)",
+    "messageLimit": "integer(default=50000, min=100, max=200000)",
+    "askCategoryOnAdd": "boolean(default=True)",
     #"cookieFilePath": "string(default='')",
     "cookieMode": "string(default='none')",
     "exportPath": "string()",
@@ -156,6 +158,7 @@ class HelpDialog(BaseInfoDialog):
 - S: Show subscription feed dialog
 - M: Show Manage Subscriptions dialog
 - U: Show User Profile Manager Dialog
+- When you add a video to Favorites or the Watch List and you have categories, you are asked which category to use. Tick "Do not ask again" to always use the main list; the setting can be turned back on in the settings.
 
 --- Live Chat Monitoring (while active) ---
 - Shift+L: Stop live chat monitoring
@@ -164,6 +167,9 @@ class HelpDialog(BaseInfoDialog):
 - Y: open YoutubePlus settings dialog
 
 --- Additional Keyboard Shortcuts (within addon dialogs) ---
+**In any list of the add-on:**
+- NVDA+End (NVDA+Shift+End with the laptop layout): Report the position of the current row, for example "23 of 67"
+
 **In Favorites and Subscription Feed Dialogs:**
 - Ctrl+1 through 9: Jump to a specific tab
 - Ctrl+Up/Down or Left/Right: Reorder tabs
@@ -199,9 +205,174 @@ class InfoDialog(BaseInfoDialog):
     def __init__(self, parent, title, info_text):
         super(InfoDialog, self).__init__(parent, title, info_text)
 
-class MessagesListCtrl(wx.ListCtrl, listmix.ListCtrlAutoWidthMixin):
+# Posted by VirtualListCtrl whenever its number of rows changes. It is a command
+# event, so it reaches the parent windows. A virtual list never sends the native
+# insert/delete item events, which some dialogs used to rely on.
+VirtualListCountChangedEvent, EVT_VLIST_COUNT_CHANGED = wx.lib.newevent.NewCommandEvent()
+
+class VirtualListCtrl(wx.ListCtrl):
+    """
+    Report-mode wx.ListCtrl with wx.LC_VIRTUAL: the control keeps no rows of its
+    own and asks for the text of a cell only when it draws or reads that cell, so
+    filling a list costs the same however many rows it has.
+
+    Two ways to feed it:
+    * Provider mode (large lists): pass ``cell_text(index, col) -> str`` (or call
+      SetCellProvider) and keep the rows in your own list. After changing that
+      list call ResetCount(len(rows)) (replaces everything, clears the selection)
+      or SetCount(len(rows)) (keeps the selection, for lists that update live).
+    * Store mode (small lists): no provider. InsertItem, SetItem, GetItemText,
+      DeleteItem, DeleteAllItems, SetItemData and GetItemData behave like the
+      normal list control, backed by a Python list; SetRows fills it in one go.
+    """
+
+    # A list cell shows at most this many UTF-16 units; the rest of a longer text is cut off by the control.
+    CELL_TEXT_LIMIT = 511
+    _by_handle = {}
+
+    def __init__(self, parent, style=0, cell_text=None):
+        wx.ListCtrl.__init__(self, parent, style=style | wx.LC_REPORT | wx.LC_VIRTUAL)
+        self._cell_text = cell_text
+        self._rows = []
+        self._data = []
+        VirtualListCtrl._by_handle[self.GetHandle()] = self
+        self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroyed)
+
+    @classmethod
+    def find_by_handle(cls, handle):
+        """The live VirtualListCtrl with this window handle, or None."""
+        return cls._by_handle.get(handle)
+
+    def _on_destroyed(self, event):
+        if event.GetEventObject() is self:
+            for handle, ctrl in list(VirtualListCtrl._by_handle.items()):
+                if ctrl is self:
+                    del VirtualListCtrl._by_handle[handle]
+        event.Skip()
+
+    @classmethod
+    def _clip(cls, text):
+        """Ends a text that is too long for a cell with "(more...)", so the user knows to read the rest elsewhere."""
+        if len(text) <= cls.CELL_TEXT_LIMIT // 2:
+            return text  # Even at two UTF-16 units per character it fits.
+        data = text.encode("utf-16-le")
+        if len(data) // 2 <= cls.CELL_TEXT_LIMIT:
+            return text
+        # Translators: Added at the end of a list cell whose text is too long to be shown completely.
+        suffix = " " + _("(more...)")
+        keep_units = cls.CELL_TEXT_LIMIT - len(suffix.encode("utf-16-le")) // 2
+        return data[:keep_units * 2].decode("utf-16-le", errors="ignore").rstrip() + suffix
+
+    def SetCellProvider(self, cell_text):
+        self._cell_text = cell_text
+
+    def OnGetItemText(self, item, col):
+        """Called by the control for every cell it draws or is asked about."""
+        try:
+            if self._cell_text is not None:
+                text = self._cell_text(item, col)
+            else:
+                text = self._rows[item][col]
+        except Exception:
+            # Rows can shrink between a repaint request and the callback.
+            log.debugWarning("YoutubePlus: virtual list could not read cell (%s, %s)", item, col, exc_info=True)
+            return ""
+        if text is None:
+            return ""
+        if not isinstance(text, str):
+            text = str(text)
+        return self._clip(text)
+
+    def _announce_count(self):
+        wx.PostEvent(self, VirtualListCountChangedEvent(self.GetId()))
+
+    def _clear_selection(self):
+        # One native call for all rows (-1), not one per selected row.
+        if self.GetItemCount() > 0:
+            self.SetItemState(-1, 0, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
+
+    def ResetCount(self, count):
+        """Replaces the whole content: clears the selection (an index would now point at another row), resizes and repaints."""
+        self._clear_selection()
+        self.SetItemCount(count)
+        if count > 0:
+            self.RefreshItems(0, count - 1)
+        self._announce_count()
+
+    def SetCount(self, count, refresh_from=0):
+        """
+        Resizes without touching the selection (for lists that update live) and redraws rows from
+        `refresh_from` on. Pass the old row count to redraw only the rows that were added, or None to
+        redraw none: redrawing a row makes NVDA read it again when it is the focused one.
+        """
+        self.SetItemCount(count)
+        if refresh_from is not None and 0 <= refresh_from < count:
+            self.RefreshItems(refresh_from, count - 1)
+        self._announce_count()
+
+    # ---- store mode: same calls as a normal list control ----
+
+    def SetRows(self, rows, data=None):
+        self._rows = [list(row) for row in rows]
+        self._data = list(data) if data is not None else [0] * len(self._rows)
+        self.ResetCount(len(self._rows))
+
+    def InsertItem(self, index, label=""):
+        if index < 0 or index > len(self._rows):
+            index = len(self._rows)
+        self._rows.insert(index, [label])
+        self._data.insert(index, 0)
+        count = len(self._rows)
+        self.SetItemCount(count)
+        self.RefreshItems(index, count - 1)
+        self._announce_count()
+        return index
+
+    def SetItem(self, index, col, label="", imageId=-1):
+        if self._cell_text is None:
+            if not 0 <= index < len(self._rows):
+                return False
+            row = self._rows[index]
+            while len(row) <= col:
+                row.append("")
+            row[col] = label
+        if 0 <= index < self.GetItemCount():
+            self.RefreshItem(index)
+        return True
+
+    def GetItemText(self, item, col=0):
+        return self.OnGetItemText(item, col)
+
+    def SetItemData(self, item, data):
+        if 0 <= item < len(self._data):
+            self._data[item] = data
+        return True
+
+    def GetItemData(self, item):
+        return self._data[item] if 0 <= item < len(self._data) else 0
+
+    def DeleteItem(self, index):
+        count = self.GetItemCount()
+        if not 0 <= index < count:
+            return False
+        if self._cell_text is None:
+            del self._rows[index]
+            del self._data[index]
+        self.SetItemCount(count - 1)
+        if index < count - 1:
+            self.RefreshItems(index, count - 2)
+        self._announce_count()
+        return True
+
+    def DeleteAllItems(self):
+        self._rows = []
+        self._data = []
+        self.ResetCount(0)
+        return True
+
+class MessagesListCtrl(VirtualListCtrl, listmix.ListCtrlAutoWidthMixin):
     def __init__(self, parent):
-        wx.ListCtrl.__init__(self, parent, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN)
+        VirtualListCtrl.__init__(self, parent, style=wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN)
         listmix.ListCtrlAutoWidthMixin.__init__(self)
         # Translators: The header for the author column in a list of messages.
         self.InsertColumn(0, _("Author"), width=200)
@@ -210,15 +381,16 @@ class MessagesListCtrl(wx.ListCtrl, listmix.ListCtrlAutoWidthMixin):
         # Translators: The header for the time column indicating when the message was sent.
         self.InsertColumn(2, _("Time"), width=150)
 
-class CommentsListCtrl(wx.ListCtrl, listmix.ListCtrlAutoWidthMixin):
+class CommentsListCtrl(VirtualListCtrl, listmix.ListCtrlAutoWidthMixin):
     def __init__(self, parent):
-        wx.ListCtrl.__init__(self, parent, style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN)
+        VirtualListCtrl.__init__(self, parent, style=wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN)
         listmix.ListCtrlAutoWidthMixin.__init__(self)
         # Translators: The header for the author column in a list of comments.
         self.InsertColumn(0, _("Author"), width=200)
         # Translators: The header for the message content column in a list of comments.
         self.InsertColumn(1, _("Message"), width=350)
         # Translators: The header for the time column indicating when the comment was sent.
+        self.InsertColumn(2, _("Time"), width=150)
         self.InsertColumn(2, _("Time"), width=150)
 
 class TimestampDialog(BaseDialogMixin, wx.Dialog):
@@ -241,7 +413,7 @@ class TimestampDialog(BaseDialogMixin, wx.Dialog):
         searchSizer.Add(self.searchTextCtrl, 1, wx.EXPAND)
         mainSizer.Add(searchSizer, 0, wx.EXPAND | wx.ALL, 5)
 
-        self.listCtrl = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.listCtrl = VirtualListCtrl(panel, style=wx.LC_SINGLE_SEL)
         # Translators: Column header for chapter titles.
         self.listCtrl.InsertColumn(0, _("Title"), width=500)
         # Translators: Column header for chapter start times.
@@ -300,16 +472,17 @@ class TimestampDialog(BaseDialogMixin, wx.Dialog):
             self.currentTextElement.SetValue("")
 
     def populate_list(self):
-        self.listCtrl.Freeze()
-        self.listCtrl.DeleteAllItems()
+        rows = []
+        start_times = []
         for chapter in self.filtered_chapters:
             start_seconds = int(chapter.get('start_time', 0))
             minutes, seconds = divmod(start_seconds, 60)
             hours, minutes = divmod(minutes, 60)
             time_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-            list_index = self.listCtrl.InsertItem(self.listCtrl.GetItemCount(), chapter.get('title', ''))
-            self.listCtrl.SetItem(list_index, 1, time_str)
-            self.listCtrl.SetItemData(list_index, start_seconds)
+            rows.append([chapter.get('title', ''), time_str])
+            start_times.append(start_seconds)
+        self.listCtrl.Freeze()
+        self.listCtrl.SetRows(rows, start_times)
         self.listCtrl.Thaw()
         if self.listCtrl.GetItemCount() > 0:
             self.listCtrl.SetItemState(0, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
@@ -431,6 +604,7 @@ class MessagesDialog(wx.Dialog):
         mainSizer.Add(searchSizer, 0, wx.EXPAND | wx.ALL, 5)
 
         self.messagesListBox = MessagesListCtrl(panel)
+        self.messagesListBox.SetCellProvider(self._message_cell_text)
         mainSizer.Add(self.messagesListBox, 1, wx.EXPAND | wx.ALL, 10)
 
         self.currentTextElement = wx.TextCtrl(panel, style=wx.TE_MULTILINE|wx.TE_READONLY)
@@ -481,44 +655,58 @@ class MessagesDialog(wx.Dialog):
         self.messages.extend(new_messages)
         # Apply message limit to the local copy in the dialog
         message_limit = config.conf["YoutubePlus"].get("messageLimit", 5000)
-        if len(self.messages) > message_limit:
+        trimmed = len(self.messages) > message_limit
+        if trimmed:
             self.messages = self.messages[-message_limit:]
-        self.refreshMessages()
+        # Without trimming, the rows already shown keep their text and only the new ones need drawing.
+        self.refreshMessages(rows_changed=trimmed)
 
-    def updateList(self):
+    def _find_message_index(self, selected_index, old_count, rows_changed):
+        """Index of the remembered selected message in the filtered list, or None if it is not there."""
+        if not rows_changed and 0 <= selected_index < min(old_count, len(self.filteredMessages)):
+            # Messages were only appended: the selected row did not move.
+            return selected_index
+        target = self.last_selected_obj
+        if not target:
+            return None
+        # Identity, not equality: comparing dictionaries one by one gets slow with tens of thousands of messages.
+        for index, msg_obj in enumerate(self.filteredMessages):
+            if msg_obj is target:
+                return index
+        return None
+
+    def _message_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the filtered messages."""
+        if not 0 <= index < len(self.filteredMessages):
+            return ""
+        msg_obj = self.filteredMessages[index]
+        if col == 0:
+            return msg_obj.get('author', '')
+        if col == 1:
+            return msg_obj.get('message', '')
+        return ""
+
+    def updateList(self, rows_changed=True):
         selected_index = self.messagesListBox.GetFirstSelected()
         if selected_index != -1 and selected_index < len(self.filteredMessages):
             self.last_selected_obj = self.filteredMessages[selected_index]
         item_count_before = self.messagesListBox.GetItemCount()
         is_at_bottom = (selected_index == item_count_before - 1)
+        has_focus = selected_index != -1 and wx.Window.FindFocus() is self.messagesListBox
         self.messagesListBox.Freeze()
         try:
-            current_item_count = self.messagesListBox.GetItemCount()
             new_item_count = len(self.filteredMessages)
-            if new_item_count < current_item_count:
-                for i in range(current_item_count - 1, new_item_count - 1, -1):
-                    self.messagesListBox.DeleteItem(i)
-                current_item_count = new_item_count
-            for i, msg_obj in enumerate(self.filteredMessages):
-                if i < current_item_count:
-                    if self.messagesListBox.GetItemText(i, 0) != msg_obj.get('author', ''):
-                        self.messagesListBox.SetItem(i, 0, msg_obj.get('author', ''))
-                    if self.messagesListBox.GetItemText(i, 1) != msg_obj.get('message', ''):
-                        self.messagesListBox.SetItem(i, 1, msg_obj.get('message', ''))
-                else:
-                    self.messagesListBox.InsertItem(i, msg_obj.get('author', ''))
-                    self.messagesListBox.SetItem(i, 1, msg_obj.get('message', ''))
-                    self.messagesListBox.SetItem(i, 2, "")
-            if self.last_selected_obj and self.last_selected_obj in self.filteredMessages:
-                try:
-                    new_index = self.filteredMessages.index(self.last_selected_obj)
+            # The control keeps no rows: it only needs the new row count. SetCount leaves the selection
+            # alone, and when messages were only appended the old rows are not redrawn, so NVDA does not
+            # read the focused row again on every incoming message.
+            self.messagesListBox.SetCount(new_item_count, refresh_from=0 if rows_changed else item_count_before)
+            new_index = self._find_message_index(selected_index, item_count_before, rows_changed)
+            if new_index is not None:
+                # Selecting a row that is already selected still makes the control send change
+                # notifications, which NVDA turns into reading the row again.
+                if new_index != selected_index:
                     self.messagesListBox.SetItemState(new_index, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
                     self.messagesListBox.EnsureVisible(new_index)
-                except ValueError:
-                    if new_item_count > 0:
-                        last_idx = new_item_count - 1
-                        self.messagesListBox.SetItemState(last_idx, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
-                        self.messagesListBox.EnsureVisible(last_idx)
             elif (is_at_bottom or selected_index == -1) and new_item_count > 0:
                 last_idx = new_item_count - 1
                 self.messagesListBox.SetItemState(last_idx, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
@@ -526,8 +714,10 @@ class MessagesDialog(wx.Dialog):
         finally:
             self.messagesListBox.Thaw()
             self.onMessageSelected(None)
+            if has_focus:
+                self.core_instance.guard_refocus(self.messagesListBox, self.messagesListBox.GetFirstSelected())
 
-    def refreshMessages(self):
+    def refreshMessages(self, rows_changed=True):
         searchText = self.searchTextCtrl.GetValue().lower()
         if searchText and not hasattr(self, '_pre_search_obj'):
             selected_index = self.messagesListBox.GetFirstSelected()
@@ -541,7 +731,7 @@ class MessagesDialog(wx.Dialog):
             ]
         else:
             self.filteredMessages = self.messages[:]
-        self.updateList()
+        self.updateList(rows_changed)
         if not searchText and hasattr(self, '_pre_search_obj'):
             try:
                 new_index = self.filteredMessages.index(self._pre_search_obj)
@@ -596,14 +786,15 @@ class MessagesDialog(wx.Dialog):
     def onCharHook(self, event):
         key = event.GetKeyCode()
         altDown = event.AltDown()
-        if key == wx.WXK_ESCAPE: self.Close()
+        ctrl = event.ControlDown()
+        if ctrl and key == ord('W'):
+            self.Close()
+        elif key == wx.WXK_ESCAPE: self.Close()
         elif altDown:
             if key == ord("C"): self.onCopy(event)
             elif key == ord("E"): self.onExport(event)
             elif key == ord("L"): self.Close()
             elif key == ord("S"): self.searchTextCtrl.SetFocus()
-            elif ctrl and key == ord('W'):
-                self.Close()
             else: event.Skip()
         else: event.Skip()
 
@@ -623,8 +814,12 @@ class MessagesDialog(wx.Dialog):
             self.last_selected_obj = self.filteredMessages[selected_index]
             msg_obj = self.filteredMessages[selected_index]
             full_text = f"{msg_obj.get('author')}: {msg_obj.get('message')}"
-            self.currentTextElement.SetValue(full_text)
-        else:
+            # The text box can return a slightly different text than it was given, so compare with what was written.
+            if full_text != getattr(self, "_text_box_text", None):
+                self._text_box_text = full_text
+                self.currentTextElement.SetValue(full_text)
+        elif getattr(self, "_text_box_text", None):
+            self._text_box_text = ""
             self.currentTextElement.SetValue("")
 
     def onClose(self, event):
@@ -671,6 +866,7 @@ class CommentsDialog(wx.Dialog):
         mainSizer.Add(self.filterComboBox, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         self.commentsListBox = CommentsListCtrl(self.panel)
+        self.commentsListBox.SetCellProvider(self._comment_cell_text)
         mainSizer.Add(self.commentsListBox, 1, wx.EXPAND | wx.ALL, 10)
 
         self.currentTextElement = wx.TextCtrl(self.panel, style=wx.TE_MULTILINE | wx.TE_READONLY)
@@ -768,16 +964,23 @@ class CommentsDialog(wx.Dialog):
 
     def onSearch(self, event):
         self.refreshComments()
+    def _comment_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the filtered comments."""
+        if not 0 <= index < len(self.filteredComments):
+            return ""
+        item = self.filteredComments[index]
+        if col == 0:
+            return '    ' * item.get('level', 0) + (item.get('author') or '')
+        if col == 1:
+            return item.get('message', '')
+        if col == 2:
+            return item.get('time', '')
+        return ""
+
     def populateList(self):
         self.commentsListBox.Freeze()
         try:
-            self.commentsListBox.DeleteAllItems()
-            for i, item in enumerate(self.filteredComments):
-                level = item.get('level', 0)
-                author_display = '    ' * level + item.get('author', '')
-                self.commentsListBox.InsertItem(i, author_display)
-                self.commentsListBox.SetItem(i, 1, item.get('message', ''))
-                self.commentsListBox.SetItem(i, 2, item.get('time', ''))
+            self.commentsListBox.ResetCount(len(self.filteredComments))
         finally:
             self.commentsListBox.Thaw()
         if self.commentsListBox.GetItemCount() > 0:
@@ -1099,7 +1302,7 @@ class VideoActionMixin:
             ui.message(_("Could not get video ID to add to favorites."))
             return
         url = f"https://www.youtube.com/watch?v={video_id}"
-        threading.Thread(target=self.core.add_item_to_favorites_worker, args=(url,), daemon=True).start()
+        self.core.add_video_with_category('fav', url)
 
     def on_add_to_fav_channel(self, event):
         video = self.get_selected_video_info()
@@ -1130,24 +1333,15 @@ class VideoActionMixin:
             currentPage = self.notebook.GetCurrentPage()
             if not currentPage: return
             listCtrl = currentPage.listCtrl
-            tab_id = getattr(currentPage, 'tab_id', None)
         else:
             listCtrl = getattr(self, 'listCtrl', None)
-            tab_id = None
         if not listCtrl: return
-        selected_index = listCtrl.GetFirstSelected()
         video_to_mark = self.get_selected_video_info()
         if not video_to_mark: return
-        self.pending_focus_info = {'tab_id': tab_id, 'index': selected_index}
         video_id = video_to_mark.get('video_id') or video_to_mark.get('id')
         if not video_id: return
         url = f"https://www.youtube.com/watch?v={video_id}"
-        threading.Thread(
-            target=self.core.add_to_watchlist_worker,
-            args=(url,),
-            kwargs={'mark_seen': is_actually_sub_dialog},
-            daemon=True
-        ).start()
+        self.core.add_video_with_category('watch', url, mark_seen=is_actually_sub_dialog)
 
     def on_view_info(self, event):
         video = self.get_selected_video_info()
@@ -1443,9 +1637,6 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
             ('added_at', _("Date Added")),
         ]
 
-    def _add_worker(self):
-        raise NotImplementedError
-
     def _sanitize_pasted_item(self, item):
         """Hook: subclasses override to strip/adjust fields on cross-list paste."""
         return dict(item)
@@ -1469,7 +1660,7 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
         self.treePane.SetSizer(tSizer)
 
         lSizer = wx.BoxSizer(wx.VERTICAL)
-        self.listCtrl = wx.ListCtrl(self.listPane, style=wx.LC_REPORT)
+        self.listCtrl = VirtualListCtrl(self.listPane, cell_text=self._list_cell_text)
         self._create_list_columns(self.listCtrl)
         lSizer.Add(self.listCtrl, 1, wx.EXPAND | wx.BOTTOM, 5)
 
@@ -1565,7 +1756,9 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
             self._restore_cat_by_id(saved_cat_id)
             current_search = getattr(self, '_saved_search_text', "")
             self.on_search(current_search)
-            if data and data.get("action") == "add" and self.listCtrl.GetItemCount() > 0:
+            added_here = data and data.get("action") == "add" and (
+                "category_id" not in data or data["category_id"] == self._get_cat_id_for_selected_node())
+            if added_here and self.listCtrl.GetItemCount() > 0:
                 last_index = self.listCtrl.GetItemCount() - 1
                 self._focus_item(last_index)
             self._update_button_states()
@@ -1819,7 +2012,6 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
     def _populate_list(self):
         self.listCtrl.Freeze()
         try:
-            self.listCtrl.DeleteAllItems()
             has_cat_col = self.listCtrl.GetColumnCount() > 4
 
             if self._search_mode:
@@ -1827,19 +2019,12 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
                     self.splitter.Unsplit(self.treePane)
                 if not has_cat_col:
                     self.listCtrl.InsertColumn(4, _("Category"), width=120)
-                for i, v in enumerate(self.filtered_items):
-                    cat_id = v.get("category_id")
-                    cat_name = next((c["name"] for c in self.categories if c["id"] == cat_id),
-                                     self._get_default_category_label())
-                    self._insert_list_row(i, v)
-                    self.listCtrl.SetItem(i, 4, cat_name)
             else:
                 if not self.splitter.IsSplit():
                     self.splitter.SplitVertically(self.treePane, self.listPane, 200)
                 if has_cat_col:
                     self.listCtrl.DeleteColumn(4)
-                for i, v in enumerate(self.filtered_items):
-                    self._insert_list_row(i, v)
+            self.listCtrl.ResetCount(len(self.filtered_items))
 
             if self.listCtrl.GetItemCount() > 0:
                 self.listCtrl.SetItemState(
@@ -1853,11 +2038,24 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
             wx.CallAfter(self.listCtrl.SetFocus)
             self._initial_focus_done = True
 
-    def _insert_list_row(self, index, video):
-        self.listCtrl.InsertItem(index, video.get("title") or _("[Unavailable video]"))
-        self.listCtrl.SetItem(index, 1, video.get("duration_str", ""))
-        self.listCtrl.SetItem(index, 2, video.get("channel_name", ""))
-        self.listCtrl.SetItem(index, 3, video.get("added_at", ""))
+    def _list_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the filtered items."""
+        if not 0 <= index < len(self.filtered_items):
+            return ""
+        video = self.filtered_items[index]
+        if col == 0:
+            return video.get("title") or _("[Unavailable video]")
+        if col == 1:
+            return video.get("duration_str", "")
+        if col == 2:
+            return video.get("channel_name", "")
+        if col == 3:
+            return video.get("added_at", "")
+        if col == 4 and self._search_mode:
+            cat_id = video.get("category_id")
+            return next((c["name"] for c in self.categories if c["id"] == cat_id),
+                        self._get_default_category_label())
+        return ""
 
     def _recompute_filtered_items(self):
         if self._search_mode:
@@ -1998,7 +2196,7 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
         except Exception:
             ui.message(_("Could not read from clipboard."))
             return
-        threading.Thread(target=self._add_worker(), args=(url,), daemon=True).start()
+        self.core.add_video_with_category(self._CATEGORY_KIND, url)
 
     def on_remove(self, event):
         selected_items = self._get_selected_items()
@@ -2372,6 +2570,7 @@ class BaseVideoListPanel(wx.Panel, VideoActionMixin):
 
 class FavVideoPanel(BaseVideoListPanel):
     _CONF_KEY = "favVideoLastCatId"
+    _CATEGORY_KIND = "fav"
     _list_display_name = _("Favorite Videos")
 
     def _get_file_path(self):
@@ -2389,11 +2588,9 @@ class FavVideoPanel(BaseVideoListPanel):
     def _get_default_category_label(self):
         return _("Videos")
 
-    def _add_worker(self):
-        return self.core.add_item_to_favorites_worker
-
 class WatchListPanel(BaseVideoListPanel):
     _CONF_KEY = "watchListLastCatId"
+    _CATEGORY_KIND = "watch"
     _list_display_name = _("Watch List")
 
     def _get_file_path(self):
@@ -2410,9 +2607,6 @@ class WatchListPanel(BaseVideoListPanel):
 
     def _get_default_category_label(self):
         return _("Watch List")
-
-    def _add_worker(self):
-        return self.core.add_to_watchlist_worker
 
     def _sanitize_pasted_item(self, item):
         return dict(item)
@@ -2432,7 +2626,7 @@ class FavChannelPanel(wx.Panel):
 
         mainSizer = wx.BoxSizer(wx.VERTICAL)
 
-        self.listCtrl = wx.ListCtrl(self, style=wx.LC_REPORT)
+        self.listCtrl = VirtualListCtrl(self, cell_text=self._channel_cell_text)
         # translator: Column header for the channel name
         self.listCtrl.InsertColumn(0, _("Channel"), width=450)
         # translator: Column header for the number of subscribers
@@ -2573,15 +2767,22 @@ class FavChannelPanel(wx.Panel):
             with open(self.fav_file_path, 'w', encoding='utf-8') as f:
                 json.dump(self.channel, f, indent=2, ensure_ascii=False)
 
+    def _channel_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the filtered channels."""
+        if not 0 <= index < len(self.filtered_channel):
+            return ""
+        item = self.filtered_channel[index]
+        if col == 0:
+            return item.get('channel_name', 'N/A')
+        if col == 1:
+            sub_count = item.get('subscriber_count')
+            return str(sub_count) if sub_count is not None else _("N/A")
+        return ""
+
     def _populate_list(self):
         self.listCtrl.Freeze()
         try:
-            self.listCtrl.DeleteAllItems()
-            for index, item in enumerate(self.filtered_channel):
-                self.listCtrl.InsertItem(index, item.get('channel_name', 'N/A'))
-                sub_count = item.get('subscriber_count')
-                sub_count_str = str(sub_count) if sub_count is not None else _("N/A")
-                self.listCtrl.SetItem(index, 1, sub_count_str)
+            self.listCtrl.ResetCount(len(self.filtered_channel))
             if self._is_first_load and self.listCtrl.GetItemCount() > 0:
                 self.listCtrl.SetItemState(0, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
                 self._is_first_load = False
@@ -2951,7 +3152,7 @@ class FavPlaylistPanel(wx.Panel):
 
         mainSizer = wx.BoxSizer(wx.VERTICAL)
 
-        self.listCtrl = wx.ListCtrl(self, style=wx.LC_REPORT)
+        self.listCtrl = VirtualListCtrl(self, cell_text=self._playlist_cell_text)
         # Translators: Column header for the title of a playlist.
         self.listCtrl.InsertColumn(0, _("Playlist Title"), width=350)
         # Translators: Column header for the name of the channel/uploader.
@@ -3188,16 +3389,24 @@ class FavPlaylistPanel(wx.Panel):
             self.listCtrl.SetItemState(0, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
             self.listCtrl.EnsureVisible(0)
 
+    def _playlist_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the filtered playlists."""
+        if not 0 <= index < len(self.filtered_playlists):
+            return ""
+        item = self.filtered_playlists[index]
+        if col == 0:
+            # Translators: Default text for playlist title or channel if missing.
+            return item.get('playlist_title', _("N/A"))
+        if col == 1:
+            return item.get('uploader', 'N/A')
+        if col == 2:
+            return str(item.get('video_count', 0))
+        return ""
+
     def _populate_list(self):
         self.listCtrl.Freeze()
         try:
-            self.listCtrl.DeleteAllItems()
-            for index, item in enumerate(self.filtered_playlists):
-                # Translators: Default text for playlist title or channel if missing.
-                default_val = _("N/A")
-                self.listCtrl.InsertItem(index, item.get('playlist_title', default_val))
-                self.listCtrl.SetItem(index, 1, item.get('uploader', 'N/A'))
-                self.listCtrl.SetItem(index, 2, str(item.get('video_count', 0)))
+            self.listCtrl.ResetCount(len(self.filtered_playlists))
             if self._is_first_load and self.listCtrl.GetItemCount() > 0:
                 self.listCtrl.SetItemState(0, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
                 self._is_first_load = False
@@ -3469,9 +3678,8 @@ class FavsDialog(BaseDialogMixin, wx.Dialog):
         self.searchCtrl.Bind(wx.EVT_TEXT, self.on_search)
         self.notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self.on_tab_changed)
         # อัปเดต visibility ทุกครั้งที่ list เพิ่ม/ลบ item ใน panel ใดก็ตาม
-        self.Bind(wx.EVT_LIST_INSERT_ITEM,      lambda e: self._update_search_sort_visibility())
-        self.Bind(wx.EVT_LIST_DELETE_ALL_ITEMS, lambda e: self._update_search_sort_visibility())
-        self.Bind(wx.EVT_LIST_DELETE_ITEM,      lambda e: self._update_search_sort_visibility())
+        # Virtual lists do not send the native insert/delete item events; they post this one instead.
+        self.Bind(EVT_VLIST_COUNT_CHANGED,      lambda e: (self._update_search_sort_visibility(), e.Skip()))
         self.Bind(wx.EVT_TREE_ITEM_EXPANDED,    lambda e: (self._update_search_sort_visibility(), e.Skip()))
         self.Bind(wx.EVT_TREE_DELETE_ITEM,      lambda e: (self._update_search_sort_visibility(), e.Skip()))
         wx.CallAfter(self.on_tab_changed, None)
@@ -3598,6 +3806,31 @@ class FavsDialog(BaseDialogMixin, wx.Dialog):
         self.__class__._instance = None
         self.Destroy()
 
+class CategoryChoiceDialog(wx.Dialog):
+    """Asks which category a video is added to, and whether to stop asking."""
+
+    def __init__(self, parent, title, choices, default_index):
+        super().__init__(parent, title=title)
+        self._choices = choices  # list of (category id or None, label)
+        mainSizer = wx.BoxSizer(wx.VERTICAL)
+        sHelper = gui.guiHelper.BoxSizerHelper(self, orientation=wx.VERTICAL)
+        # Translators: Label of the list of categories in the dialog shown when a video is added.
+        self.categoryCombo = sHelper.addLabeledControl(
+            _("&Category:"), wx.ComboBox, choices=[label for _category_id, label in choices], style=wx.CB_READONLY)
+        self.categoryCombo.SetSelection(default_index)
+        # Translators: Checkbox in the dialog shown when a video is added. When checked, the dialog is not shown again.
+        self.dontAskCheck = sHelper.addItem(wx.CheckBox(self, label=_("&Do not ask again (always add to the main list)")))
+        sHelper.addDialogDismissButtons(wx.OK | wx.CANCEL)
+        mainSizer.Add(sHelper.sizer, border=gui.guiHelper.BORDER_FOR_DIALOGS, flag=wx.ALL)
+        self.SetSizerAndFit(mainSizer)
+        self.CentreOnScreen()
+        self.categoryCombo.SetFocus()
+
+    def GetValues(self):
+        """(category id or None, True if the dialog should not be shown again)"""
+        return self._choices[self.categoryCombo.GetSelection()][0], self.dontAskCheck.GetValue()
+
+
 class SearchHistoryPanel(wx.Panel):
     """Panel showing search history, accessible as a tab in FavDialog."""
 
@@ -3605,12 +3838,13 @@ class SearchHistoryPanel(wx.Panel):
         wx.Panel.__init__(self, parent)
         self.core = core_instance
         self.history = []
+        self._shown = []  # entries currently displayed (all of them, or the search matches)
         self.history_file = self.core.get_profile_path("search_history.json")
         self._current_sort = None
 
         mainSizer = wx.BoxSizer(wx.VERTICAL)
 
-        self.listCtrl = wx.ListCtrl(self, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.listCtrl = VirtualListCtrl(self, style=wx.LC_SINGLE_SEL, cell_text=self._history_cell_text)
         # Translators: Column header for the search keyword in search history.
         self.listCtrl.InsertColumn(0, _("Keyword"), width=300)
         # Translators: Column header for the number of results fetched in search history.
@@ -3668,11 +3902,8 @@ class SearchHistoryPanel(wx.Panel):
         if not self or not self.listCtrl or not self.listCtrl.IsShown():
             return
         self.history = self.core._load_json_list(self.history_file)
-        self.listCtrl.DeleteAllItems()
-        for index, item in enumerate(self.history):
-            self.listCtrl.InsertItem(index, self._format_history_keyword(item))
-            self.listCtrl.SetItem(index, 1, str(item.get('result_count', '')))
-            self.listCtrl.SetItem(index, 2, item.get('searched_at', ''))
+        self._shown = self.history
+        self.listCtrl.ResetCount(len(self._shown))
         if self.listCtrl.GetItemCount() > 0:
             self.listCtrl.SetItemState(
                 0,
@@ -3766,11 +3997,8 @@ class SearchHistoryPanel(wx.Panel):
             except (ValueError, TypeError):
                 return (1, str(val).lower())
         self.history.sort(key=sort_key, reverse=not ascending)
-        self.listCtrl.DeleteAllItems()
-        for index, item in enumerate(self.history):
-            self.listCtrl.InsertItem(index, self._format_history_keyword(item))
-            self.listCtrl.SetItem(index, 1, str(item.get('result_count', '')))
-            self.listCtrl.SetItem(index, 2, item.get('searched_at', ''))
+        self._shown = self.history
+        self.listCtrl.ResetCount(len(self._shown))
         if self.listCtrl.GetItemCount() > 0:
             self.listCtrl.SetItemState(
                 0,
@@ -3790,11 +4018,24 @@ class SearchHistoryPanel(wx.Panel):
         self.removeBtn.Enable(has_selection)
         self.clearAllBtn.Enable(has_items)
 
+    def _history_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the entries being shown."""
+        if not 0 <= index < len(self._shown):
+            return ""
+        item = self._shown[index]
+        if col == 0:
+            return self._format_history_keyword(item)
+        if col == 1:
+            return str(item.get('result_count', ''))
+        if col == 2:
+            return item.get('searched_at', '')
+        return ""
+
     def _get_selected_item(self):
         idx = self.listCtrl.GetFirstSelected()
-        if idx == -1:
+        if idx == -1 or idx >= len(self._shown):
             return None, -1
-        return self.history[idx], idx
+        return self._shown[idx], idx
 
     # ── Key handler ───────────────────────────────────────────────────────────
 
@@ -3837,13 +4078,9 @@ class SearchHistoryPanel(wx.Panel):
 
     def on_search(self, search_text):
         """Filter history list by keyword."""
-        self.listCtrl.DeleteAllItems()
         query = search_text.strip().lower()
-        filtered = [h for h in self.history if query in h.get('keyword', '').lower()] if query else self.history
-        for index, item in enumerate(filtered):
-            self.listCtrl.InsertItem(index, self._format_history_keyword(item))
-            self.listCtrl.SetItem(index, 1, str(item.get('result_count', '')))
-            self.listCtrl.SetItem(index, 2, item.get('searched_at', ''))
+        self._shown = [h for h in self.history if query in h.get('keyword', '').lower()] if query else self.history
+        self.listCtrl.ResetCount(len(self._shown))
         if self.listCtrl.GetItemCount() > 0:
             self.listCtrl.SetItemState(0, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED, wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED)
         self._update_button_states()
@@ -3860,9 +4097,11 @@ class SearchHistoryPanel(wx.Panel):
         item, idx = self._get_selected_item()
         if not item:
             return
-        del self.history[idx]
+        # The selected row indexes the entries being shown, which may be only the search matches.
+        self.history = [h for h in self.history if h is not item]
+        self._shown = [h for h in self._shown if h is not item]
         self.core._save_json_list(self.history_file, self.history)
-        self.listCtrl.DeleteItem(idx)
+        self.listCtrl.ResetCount(len(self._shown))
         new_count = self.listCtrl.GetItemCount()
         if new_count > 0:
             new_sel = min(idx, new_count - 1)
@@ -3885,6 +4124,7 @@ class SearchHistoryPanel(wx.Panel):
         ) != wx.YES:
             return
         self.history = []
+        self._shown = self.history
         self.core._save_json_list(self.history_file, self.history)
         self.listCtrl.DeleteAllItems()
         self._update_button_states()
@@ -4139,7 +4379,7 @@ class ChannelVideoDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         self.content_type_label = content_type_label
         panel = wx.Panel(self)
         mainSizer = wx.BoxSizer(wx.VERTICAL)
-        self.listCtrl = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.listCtrl = VirtualListCtrl(panel, style=wx.LC_SINGLE_SEL, cell_text=self._video_cell_text)
         self.listCtrl.InsertColumn(0, _("Title"), width=450)
         # Translators: Column header: "Type" for channel-only search results
         # (the row 2 value is just the literal word "Channel"), "Videos" for
@@ -4235,12 +4475,20 @@ class ChannelVideoDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
             ).start()
         self.Destroy()
 
-    def _populate_list(self):
-        for index, video in enumerate(self.videos):
+    def _video_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the videos."""
+        if not 0 <= index < len(self.videos):
+            return ""
+        video = self.videos[index]
+        if col == 0:
             # Translators: Default text for a video title if it's missing.
-            default_val = _("N/A")
-            self.listCtrl.InsertItem(index, video.get('title') or default_val)
-            self.listCtrl.SetItem(index, 1, video.get('duration_str', ''))
+            return video.get('title') or _("N/A")
+        if col == 1:
+            return video.get('duration_str', '')
+        return ""
+
+    def _populate_list(self):
+        self.listCtrl.ResetCount(len(self.videos))
 
     def on_list_key_down(self, event):
         key_code = event.GetKeyCode()
@@ -4278,7 +4526,7 @@ class ChannelCollectionDialog(BaseDialogMixin, wx.Dialog):
         panel = wx.Panel(self)
         mainSizer = wx.BoxSizer(wx.VERTICAL)
 
-        self.listCtrl = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.listCtrl = VirtualListCtrl(panel, style=wx.LC_SINGLE_SEL, cell_text=self._item_cell_text)
         # Translators: Column header for the playlist title.
         self.listCtrl.InsertColumn(0, _("Playlist Title"), width=400)
         # Translators: Column header for the number of videos in a playlist,
@@ -4336,12 +4584,20 @@ class ChannelCollectionDialog(BaseDialogMixin, wx.Dialog):
             )
         wx.CallAfter(self.listCtrl.SetFocus)
 
-    def _populate_list(self):
-        self.listCtrl.DeleteAllItems()
-        for index, item in enumerate(self.items):
-            self.listCtrl.InsertItem(index, item.get('title', _("N/A")))
+    def _item_cell_text(self, index, col):
+        """Virtual list callback: the text of one cell, read straight from the items."""
+        if not 0 <= index < len(self.items):
+            return ""
+        item = self.items[index]
+        if col == 0:
+            return item.get('title', _("N/A"))
+        if col == 1:
             count = item.get('duration_str', '')   # worker เก็บ video_count ใน duration_str
-            self.listCtrl.SetItem(index, 1, str(count) if count else '-')
+            return str(count) if count else '-'
+        return ""
+
+    def _populate_list(self):
+        self.listCtrl.ResetCount(len(self.items))
 
     def on_list_key_down(self, event):
         key = event.GetKeyCode()
@@ -4474,7 +4730,7 @@ class ManageSubscriptionsDialog(BaseDialogMixin, wx.Dialog):
         leftSizer = wx.BoxSizer(wx.VERTICAL)
         # Translators: Label for the list of subscribed channels.
         leftSizer.Add(wx.StaticText(leftPanel, label=_("Subscribed &Channels:")), 0, wx.BOTTOM, 5)
-        self.channelListCtrl = wx.ListCtrl(leftPanel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        self.channelListCtrl = VirtualListCtrl(leftPanel, style=wx.LC_SINGLE_SEL)
         # Translators: Column header for channel name.
         self.channelListCtrl.InsertColumn(0, _("Channel Name"), width=300)
         leftSizer.Add(self.channelListCtrl, 1, wx.EXPAND)
@@ -4620,7 +4876,6 @@ class ManageSubscriptionsDialog(BaseDialogMixin, wx.Dialog):
     def _populate_channel_list(self):
         """Populates the channel list based on the category filter."""
         selected_channel_url = self._current_channel_url
-        self.channelListCtrl.DeleteAllItems()
         filter_selection = self.categoryFilterCombo.GetSelection()
         channels_to_show = []
         if filter_selection <= 0:
@@ -4639,12 +4894,15 @@ class ManageSubscriptionsDialog(BaseDialogMixin, wx.Dialog):
             except Exception as e:
                 log.error("Failed to filter channels by category: %s", e)
         new_selection_index = -1
+        index_by_url = {v[0]: i for i, v in enumerate(self.all_channels)}
+        rows = []
+        original_indexes = []
         for index, (url, name) in enumerate(channels_to_show):
-            self.channelListCtrl.InsertItem(index, name)
-            original_index = next((i for i, v in enumerate(self.all_channels) if v[0] == url), -1)
-            self.channelListCtrl.SetItemData(index, original_index)
+            rows.append([name])
+            original_indexes.append(index_by_url.get(url, -1))
             if url == selected_channel_url:
                 new_selection_index = index
+        self.channelListCtrl.SetRows(rows, original_indexes)
         if new_selection_index != -1:
             self.channelListCtrl.SetItemState(
                 new_selection_index,
@@ -4818,7 +5076,6 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         self.tab_order = []
         self.view_mode = "unseen" # unseen or all
         self.progress_dialog = None
-        self.pending_focus_info = None
         panel = wx.Panel(self)
         mainSizer = wx.BoxSizer(wx.VERTICAL)
 
@@ -4870,44 +5127,20 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         self.__class__._instance = None
         self.Destroy()
 
-    def _save_all_tab_positions(self):
-        positions = {}
-        for i in range(self.notebook.GetPageCount()):
-            page = self.notebook.GetPage(i)
-            if hasattr(page, 'listCtrl') and hasattr(page, 'tab_id'):
-                idx = page.listCtrl.GetFirstSelected()
-                positions[str(page.tab_id)] = idx if idx != -1 else 0
-        return positions
-
     def _on_subscriptions_updated(self):
-        # NOTE: wx.Notebook.AddPage() -- when adding the first page to a
-        # notebook just emptied by DeleteAllPages() -- forces this dialog's
-        # top-level window to the OS foreground as a side effect, regardless
-        # of what the user was focused on before a background update fired.
-        # An earlier version of this method tried to detect that and hand
-        # focus back to wherever it was previously, but calling .SetFocus()
-        # on another add-on's window from the outside like that corrupted
-        # its internal list/tree state (confirmed in testing) -- worse than
-        # the focus-stealing itself. So we've accepted the tradeoff: this
-        # dialog may steal foreground focus during a background update if
-        # it's left open, but at least ends up in a fully working state
-        # afterward. The user can simply switch back to what they were
-        # doing; that's preferable to a corrupted control elsewhere.
-        currentPage = self.notebook.GetCurrentPage()
-        last_tab_id = currentPage.tab_id if currentPage else "all"
-        saved_positions = self._save_all_tab_positions()
-        deleted_id = self.pending_focus_info.get('deleted_video_id') if self.pending_focus_info else None
-        self.pending_focus_info = None
         if self.progress_dialog:
             self.progress_dialog.Update(self.progress_dialog.GetRange())
             self.progress_dialog = None
-        self._build_all_tabs(
-            select_tab_id=last_tab_id,
-            saved_positions=saved_positions,
-            deleted_video_id=deleted_id,
-        )
+        if self._refresh_in_place():
+            return
+        # The set of tabs changed (a category was added, renamed, removed or moved): rebuild the notebook. That
+        # brings this dialog to the foreground (wx.Notebook.AddPage does it); that is accepted.
+        currentPage = self.notebook.GetCurrentPage()
+        last_tab_id = currentPage.tab_id if currentPage else "all"
+        self._build_all_tabs(select_tab_id=last_tab_id)
 
-    def _build_all_tabs(self, select_tab_id=None, saved_positions=None, deleted_video_id=None):
+    def _load_feed_data(self):
+        """Reloads the videos (unseen ones or all, as chosen) and the user categories from the database."""
         try:
             con = sqlite3.connect(self.db_path)
             cur = con.cursor()
@@ -4926,6 +5159,9 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         except Exception as e:
             log.error("Failed to load data for SubDialog: %s", e)
             self.all_videos, self.user_categories = [], []
+
+    def _compute_tab_order(self):
+        """The tabs in the order they are shown: the saved order first, then any tab that is new."""
         # Translators: Default tab names for different types of content.
         fixed_tabs = [
             {'id': 'all', 'name': _("All")},
@@ -4937,19 +5173,119 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         default_order_tabs = fixed_tabs + user_tabs
         saved_order = config.conf["YoutubePlus"].get("subTabOrder", "").split(',')
         all_tabs_dict = {str(t['id']): t for t in default_order_tabs}
-        self.tab_order = []
+        tab_order = []
         if saved_order and saved_order[0]:
             for tab_id_str in saved_order:
                 if tab_id_str in all_tabs_dict:
-                    self.tab_order.append(all_tabs_dict.pop(tab_id_str))
-        self.tab_order.extend(all_tabs_dict.values())
+                    tab_order.append(all_tabs_dict.pop(tab_id_str))
+        tab_order.extend(all_tabs_dict.values())
+        return tab_order
+
+    def _videos_for_tab(self, tab_id):
+        """The videos that belong to one tab."""
+        videos_to_show = []
+        if tab_id == "all":
+            videos_to_show = self.all_videos
+        elif tab_id in ["videos", "shorts", "streams"]:
+            videos_to_show = [v for v in self.all_videos if v.get('content_type') == tab_id]
+        else:
+            try:
+                con = sqlite3.connect(self.db_path)
+                cur = con.cursor()
+                cur.execute("SELECT channel_url FROM channel_category_links WHERE category_id = ?", (tab_id,))
+                channel_urls = {row[0] for row in cur.fetchall()}
+                con.close()
+                videos_to_show = [v for v in self.all_videos if v.get('channel_url') in channel_urls]
+            except Exception as e:
+                log.error("Failed to filter videos for category %s: %s", tab_id, e)
+        return videos_to_show
+
+    def _refresh_in_place(self):
+        """
+        Reloads the feed into the tabs that are already shown. Rebuilding the notebook would bring the dialog to
+        the foreground and make NVDA read the focused row again; here the lists are only resized and redrawn.
+        Returns False when the set of tabs changed, so the notebook has to be rebuilt.
+        """
+        focus_memory = self._get_focus_memory()
+        self._load_feed_data()
+        if [(t['id'], t['name']) for t in self._compute_tab_order()] != [(t['id'], t['name']) for t in self.tab_order]:
+            return False
+        for i in range(self.notebook.GetPageCount()):
+            page = self.notebook.GetPage(i)
+            self._refresh_panel_in_place(page, focus_memory.get(page.tab_id))
+        return True
+
+    def _refresh_panel_in_place(self, panel, remembered):
+        list_ctrl = panel.listCtrl
+        had_focus = wx.Window.FindFocus() is list_ctrl
+        old_row = list_ctrl.GetFirstSelected()
+        panel.videos = self._videos_for_tab(panel.tab_id)
+        new_ids = [v.get('id') for v in panel.videos]
+        focus_index = self._focus_index_for(new_ids, remembered)
+        list_ctrl.SetCount(len(panel.videos))
+        if panel.videos and focus_index != old_row:
+            list_ctrl.SetItemState(
+                focus_index,
+                wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED,
+                wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED
+            )
+            list_ctrl.EnsureVisible(focus_index)
+        self._update_tab_button_states(panel)
+        # The same video stays focused (even if its row number changed): do not let NVDA read it again.
+        same_video = bool(remembered) and remembered[1] is not None and focus_index < len(new_ids) and new_ids[focus_index] == remembered[1]
+        if had_focus and same_video:
+            self.core.guard_refocus(list_ctrl, focus_index)
+
+    def _get_focus_memory(self):
+        """
+        For every tab currently shown, remembers its video ids in order and which one has the focus,
+        so a rebuild can put each tab's focus back on the same video (or the next one that remains).
+        """
+        memory = {}
+        for i in range(self.notebook.GetPageCount()):
+            page = self.notebook.GetPage(i)
+            videos = getattr(page, 'videos', None)
+            if videos is None or not hasattr(page, 'listCtrl'):
+                continue
+            index = page.listCtrl.GetFirstSelected()
+            focused_id = videos[index].get('id') if 0 <= index < len(videos) else None
+            memory[page.tab_id] = ([v.get('id') for v in videos], focused_id)
+        return memory
+
+    @staticmethod
+    def _focus_index_for(new_ids, remembered):
+        """
+        Index to focus in a rebuilt tab: the remembered video if it is still there, otherwise the next
+        remembered video that remains (a video marked as seen disappears), otherwise the previous one
+        that remains, otherwise the first row.
+        """
+        if not new_ids or not remembered:
+            return 0
+        old_ids, focused_id = remembered
+        if focused_id is None:
+            return 0
+        position = {video_id: i for i, video_id in enumerate(new_ids)}
+        if focused_id in position:
+            return position[focused_id]
+        try:
+            start = old_ids.index(focused_id)
+        except ValueError:
+            return 0
+        for video_id in old_ids[start + 1:]:
+            if video_id in position:
+                return position[video_id]
+        for video_id in reversed(old_ids[:start]):
+            if video_id in position:
+                return position[video_id]
+        return 0
+
+    def _build_all_tabs(self, select_tab_id=None):
+        focus_memory = self._get_focus_memory()
+        self._load_feed_data()
+        self.tab_order = self._compute_tab_order()
         self.notebook.DeleteAllPages()
         for tab_info in self.tab_order:
-            page = self._create_tab_panel(
-                tab_info['id'],
-                saved_position=saved_positions.get(str(tab_info['id']), 0) if saved_positions else 0,
-                deleted_video_id=deleted_video_id
-            )
+            page = self._create_tab_panel(tab_info['id'], focus_memory)
             # NOTE: wx.Notebook.AddPage(), when adding the first page to a
             # notebook just emptied by DeleteAllPages(), forces its native
             # tab control to take focus -- which yanks this dialog's
@@ -4969,18 +5305,8 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         self.notebook.SetSelection(initial_selection)
         if self.notebook.GetPageCount() > 0:
             self._update_dialog_title()
-            # Always focus the actual list control (not the tab page panel --
-            # the panel itself isn't the widget NVDA needs focused to
-            # announce the current row). wx.Notebook.AddPage() above already
-            # forces this dialog to the OS foreground as a side effect of
-            # rebuilding the tabs regardless of where focus was before, so
-            # there's no longer a "don't steal focus" case to preserve --
-            # once the dialog has already become the foreground window, the
-            # least-broken thing we can do is make sure its own list is
-            # left in a focused, usable state rather than nowhere at all
-            # (see the original bug this whole investigation started from).
+            # Focus the list control itself (not the tab page panel): it is the widget NVDA reads rows from.
             self.notebook.GetCurrentPage().listCtrl.SetFocus()
-        self.pending_focus_info = None
 
     def _move_tab(self, direction):
         """
@@ -5037,10 +5363,37 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         full_title = _("Subscription Feed - {tab_name} - YoutubePlus").format(tab_name=tab_title) + " - [{profile}]".format(profile=active_profile)
         self.SetTitle(full_title)
 
-    def _create_tab_panel(self, tab_id, saved_position=0, deleted_video_id=None):
+    def _make_tab_cell_text(self, panel):
+        """Builds the virtual list callback for one tab: cells are read from panel.videos on demand."""
+        # Translators: Map for content type display names.
+        type_map = {
+            "videos": _("Video"),
+            "shorts": _("Shorts"),
+            "streams": _("Live")
+        }
+        # Translators: Default text for missing video information.
+        na_text = _("N/A")
+
+        def cell_text(index, col):
+            videos = getattr(panel, 'videos', None) or []
+            if not 0 <= index < len(videos):
+                return ""
+            video = videos[index]
+            if col == 0:
+                return video.get('title', na_text)
+            if col == 1:
+                return type_map.get(video.get('content_type', 'videos'), _("Video"))
+            if col == 2:
+                return video.get('channel_name', 'N/A')
+            if col == 3:
+                return video.get('duration_str', 'N/A')
+            return ""
+        return cell_text
+
+    def _create_tab_panel(self, tab_id, focus_memory=None):
         panel = wx.Panel(self.notebook)
         sizer = wx.BoxSizer(wx.VERTICAL)
-        listCtrl = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+        listCtrl = VirtualListCtrl(panel, style=wx.LC_SINGLE_SEL, cell_text=self._make_tab_cell_text(panel))
         # Translators: Column headers for the video list.
         listCtrl.InsertColumn(0, _("Video Title"), width=350)
         # Translators: Header for the content type column (Video, Short, or Live).
@@ -5072,66 +5425,18 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         listCtrl.Bind(wx.EVT_CONTEXT_MENU, self._on_list_right_click)
         listCtrl.Bind(wx.EVT_LIST_ITEM_SELECTED, lambda e, p=panel: self._update_tab_button_states(p))
         listCtrl.Bind(wx.EVT_LIST_ITEM_DESELECTED, lambda e, p=panel: self._update_tab_button_states(p))
-        self._populate_list_for_panel(panel, saved_position=saved_position, deleted_video_id=deleted_video_id)
+        self._populate_list_for_panel(panel, focus_memory)
         return panel
 
-    def _populate_list_for_panel(self, panel, saved_position=0, deleted_video_id=None):
+    def _populate_list_for_panel(self, panel, focus_memory=None):
         tab_id = panel.tab_id
-        videos_to_show = []
-        if tab_id == "all":
-            videos_to_show = self.all_videos
-        elif tab_id in ["videos", "shorts", "streams"]:
-            videos_to_show = [v for v in self.all_videos if v.get('content_type') == tab_id]
-        else:
-            try:
-                con = sqlite3.connect(self.db_path)
-                cur = con.cursor()
-                cur.execute("SELECT channel_url FROM channel_category_links WHERE category_id = ?", (tab_id,))
-                channel_urls = {row[0] for row in cur.fetchall()}
-                con.close()
-                videos_to_show = [v for v in self.all_videos if v.get('channel_url') in channel_urls]
-            except Exception as e:
-                log.error("Failed to filter videos for category %s: %s", tab_id, e)
+        videos_to_show = self._videos_for_tab(tab_id)
 
-        panel.listCtrl.DeleteAllItems()
         panel.videos = videos_to_show
-        # Translators: Map for content type display names.
-        type_map = {
-            "videos": _("Video"),
-            "shorts": _("Shorts"),
-            "streams": _("Live")
-        }
-        for index, video in enumerate(videos_to_show):
-            # Translators: Default text for missing video information.
-            na_text = _("N/A")
-            panel.listCtrl.InsertItem(index, video.get('title', na_text))
-            content_type = video.get('content_type', 'videos')
-            display_type = type_map.get(content_type, _("Video"))
-            panel.listCtrl.SetItem(index, 1, display_type)
-            panel.listCtrl.SetItem(index, 2, video.get('channel_name', 'N/A'))
-            panel.listCtrl.SetItem(index, 3, video.get('duration_str', 'N/A'))
-        item_count = panel.listCtrl.GetItemCount()
-        if item_count > 0:
-            focus_index = 0
-            if deleted_video_id:
-                remaining_ids = [v.get('id') for v in videos_to_show]
-                all_ids = [v.get('id') for v in self.all_videos]
-                try:
-                    deleted_pos = all_ids.index(deleted_video_id)
-                    for next_id in all_ids[deleted_pos + 1:]:
-                        if next_id in remaining_ids:
-                            focus_index = remaining_ids.index(next_id)
-                            break
-                    else:
-                        for prev_id in reversed(all_ids[:deleted_pos]):
-                            if prev_id in remaining_ids:
-                                focus_index = remaining_ids.index(prev_id)
-                                break
-                except ValueError:
-                    focus_index = min(saved_position, item_count - 1)
-            else:
-                focus_index = min(saved_position, item_count - 1)
-
+        panel.listCtrl.ResetCount(len(videos_to_show))
+        if panel.listCtrl.GetItemCount() > 0:
+            remembered = (focus_memory or {}).get(tab_id)
+            focus_index = self._focus_index_for([v.get('id') for v in videos_to_show], remembered)
             panel.listCtrl.SetItemState(
                 focus_index,
                 wx.LIST_STATE_SELECTED | wx.LIST_STATE_FOCUSED,
@@ -5254,11 +5559,6 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         self._build_all_tabs(select_tab_id=last_tab_id)
 
     def on_manage_subscriptions(self, event):
-        currentPage = self.notebook.GetCurrentPage()
-        if currentPage and hasattr(currentPage, 'listCtrl'):
-            self.pending_focus_index = currentPage.listCtrl.GetFirstSelected()
-        else:
-            self.pending_focus_index = -1
         dlg = ManageSubscriptionsDialog(self, self.core)
         dlg.ShowModal()
         wx.CallAfter(self.notebook.GetCurrentPage().SetFocus)
@@ -5323,17 +5623,8 @@ class SubDialog(BaseDialogMixin, VideoActionMixin, wx.Dialog):
         menu.Destroy()
 
     def on_mark_seen(self, event):
-        currentPage = self.notebook.GetCurrentPage()
-        if not currentPage: return
-        listCtrl = currentPage.listCtrl
-        selected_index = listCtrl.GetFirstSelected()
         video_to_mark = self.get_selected_video_info()
         if not video_to_mark: return
-        self.pending_focus_info = {
-            'tab_id': currentPage.tab_id,
-            'index': selected_index,
-            'deleted_video_id': video_to_mark.get('id')
-        }
         video_id = video_to_mark.get('id')
         if self.core.mark_videos_as_seen(video_id):
             # Translators: Brief notification when a video is marked as seen.

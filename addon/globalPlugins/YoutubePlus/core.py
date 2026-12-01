@@ -16,7 +16,7 @@ import json
 import os
 import re
 import webbrowser
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, ExitStack
 from http.cookiejar import MozillaCookieJar
 from functools import wraps
 import ui
@@ -40,16 +40,13 @@ import unicodedata
 import sys
 import shutil
 import winreg
-import virtualBuffers
-import extensionPoints
 from comtypes import COMError
 import NVDAObjects.IAccessible
 from NVDAObjects.UIA import UIA
-# Third-party libraries
-import pytchat
-import yt_dlp
-from yt_dlp.utils import DownloadError, ExtractorError
 import versionInfo
+# The library paths and the DLL directory must be set up BEFORE the third-party imports below: yt-dlp
+# looks for optional modules such as sqlite3 once, when it is first imported, and silently disables
+# features (for example reading Firefox cookies) when they are missing at that moment.
 addonDir = os.path.dirname(__file__)
 is64Bit = sys.maxsize > 2**32
 archDir = "x64" if is64Bit else "x86"
@@ -69,6 +66,10 @@ if is64Bit and v_year >= 2026 and hasattr(os, 'add_dll_directory'):
     except Exception:
         pass
 import sqlite3
+# Third-party libraries
+import pytchat
+import yt_dlp
+from yt_dlp.utils import DownloadError, ExtractorError
 
 # Local addon modules
 from .dialogs import (
@@ -84,7 +85,9 @@ from .dialogs import (
     ChannelCollectionDialog,
     ManageSubscriptionsDialog,
     ProfileManagementDialog,
-    DownloadProgressDialog
+    DownloadProgressDialog,
+    VirtualListCtrl,
+    CategoryChoiceDialog
 )
 from . import utils 
 from . import attachments
@@ -102,9 +105,31 @@ def finally_(func, final):
     return new
 
 class _SilentLogger:
+    # Warnings yt-dlp prints when it has no downloadable formats. That is normal for operations that only
+    # read a video's details (see GlobalPlugin._get_ydl_instance), so they are not logged for those.
+    _NO_FORMATS_WARNINGS = (
+        "Only images are available for download",
+        "Requested format is not available",
+    )
+
+    def __init__(self, expect_no_formats=False):
+        self.expect_no_formats = expect_no_formats
+
     def debug(self, msg): pass
     def info(self, msg): pass
-    def warning(self, msg): pass
+    # Warning texts already written to the NVDA log in this session. yt-dlp repeats the same
+    # warning on every request, so each distinct text is logged once, up to a small limit.
+    _seen_warnings = set()
+
+    def warning(self, msg):
+        # Kept visible at the default NVDA log level: this is where yt-dlp reports things like a missing JavaScript runtime.
+        text = str(msg)
+        if self.expect_no_formats and any(phrase in text for phrase in self._NO_FORMATS_WARNINGS):
+            return
+        if text in self._seen_warnings or len(self._seen_warnings) >= 50:
+            return
+        self._seen_warnings.add(text)
+        log.warning("yt-dlp warning: %s", text[:500])
     def error(self, msg):
         ignored = [
             "does not have a",
@@ -117,17 +142,8 @@ class _SilentLogger:
             return
         log.error("yt-dlp: %s", msg)
 
-# The getCurrentURL functions are taken from BrowserNav's via Tony Malykh
-
-globalUpdateUrlCounter = 0
-globalVars.currentURL = None
-updateURLLock = threading.Lock()
-URL_WATCH_DELAYS_MS = [300, 700, 2000, 7000]
-api.postFocusOrURLChange = extensionPoints.Action()
-
-def getCurrentURL():
-    return globalVars.currentURL
-api.getCurrentURL = getCurrentURL
+# getFocusedURL is adapted from BrowserNav by Tony Malykh. It is only called when a
+# command needs the current page URL; the URL is no longer tracked on every focus change.
 
 def getFocusedURL():
     focus = api.getFocusObject()
@@ -151,44 +167,6 @@ def getFocusedURL():
     else:
         return None
 
-def updateURLIfChanged():
-    newURL = getFocusedURL()
-    if globalVars.currentURL != newURL:
-        api.postFocusOrURLChange.notify()
-    globalVars.currentURL = newURL
-
-def watchURLAsync(localUpdateUrlCounter, delays=None):
-    delays = delays or URL_WATCH_DELAYS_MS
-    for delayMs in delays:
-        yield delayMs
-        with updateURLLock:
-            global globalUpdateUrlCounter
-            if globalUpdateUrlCounter != localUpdateUrlCounter:
-                return
-            updateURLIfChanged()
-
-def watchURL(initialDelayMs=None):
-    with updateURLLock:
-        global globalUpdateUrlCounter
-        globalUpdateUrlCounter += 1
-        localUpdateUrlCounter = globalUpdateUrlCounter
-        updateURLIfChanged()
-    utils.executeAsynchronously(watchURLAsync(localUpdateUrlCounter, None))
-
-originalSetFocusObject = None
-originalVirtualBufferHandleUpdate = None
-
-def bnSetFocusObject(obj):
-    result = originalSetFocusObject(obj)
-    watchURL()
-    api.postFocusOrURLChange.notify()
-    return result
-
-def bnVirtualBufferHandleUpdate(self):
-    result = originalVirtualBufferHandleUpdate(self)
-    watchURL()
-    return result
-
 # Live chat events with an alert: pytchat type -> (config key, wav file in the
 # sounds folder, fallback beep pitch in Hz used when the wav file is missing).
 CHAT_ALERTS = {
@@ -207,7 +185,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         super(GlobalPlugin, self).__init__(*args, **kwargs)
         log.info("YoutubePlus addon initializing.")
         GlobalPlugin.instance = self
-        global originalSetFocusObject, originalVirtualBufferHandleUpdate
         self._callbacks = {}
         self.chat = None
         self.active = False
@@ -246,10 +223,39 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         threading.Thread(target=_delayed_startup_update, daemon=True).start()
         #threading.Thread(target=self._update_subscription_feed_worker, kwargs={'silent': True}, daemon=True).start()
         self.manage_auto_update_timer()
-        originalSetFocusObject = api.setFocusObject
-        api.setFocusObject = bnSetFocusObject
-        originalVirtualBufferHandleUpdate = virtualBuffers.VirtualBuffer._handleUpdate
-        virtualBuffers.VirtualBuffer._handleUpdate = bnVirtualBufferHandleUpdate
+
+    # After a list is updated, the control sends the focus event for the row that is already focused again, and NVDA
+    # reads that row once more (in the NVDA log: loseFocus, becomeNavigatorObject and gainFocus for the same row
+    # within a few tens of milliseconds). A dialog calls guard_refocus() right after it updated a list that had the
+    # focus; the gainFocus for that row that follows within _REFOCUS_WINDOW_S is dropped.
+    _REFOCUS_WINDOW_S = 0.5
+
+    def guard_refocus(self, list_ctrl, row_index):
+        """Main thread. `row_index` is the row that has the focus in `list_ctrl` after the update."""
+        self._refocus_guard = (list_ctrl.GetHandle(), row_index + 1, time.monotonic() + self._REFOCUS_WINDOW_S)
+
+    def event_gainFocus(self, obj, nextHandler, *args, **kwargs):
+        """Drops the repeated gainFocus for a list row that a dialog guarded after updating its list."""
+        try:
+            guard = getattr(self, "_refocus_guard", None)
+            if (
+                guard
+                and time.monotonic() < guard[2]
+                and getattr(obj, "windowHandle", None) == guard[0]
+                and getattr(obj, "IAccessibleChildID", None) == guard[1]
+            ):
+                if not getattr(self, "_refocus_logged", False):
+                    self._refocus_logged = True
+                    log.info("YoutubePlus: ignoring a repeated focus event on a list that was just updated.")
+                return
+        except Exception:
+            log.exception("YoutubePlus: the repeated focus filter failed.")
+        nextHandler()
+
+    def chooseNVDAObjectOverlayClasses(self, obj, clsList):
+        """NVDA+End on a row of one of the add-on's lists reports the row position instead of the (missing) status bar."""
+        if VirtualListCtrl.find_by_handle(getattr(obj, "windowHandle", 0)) is not None:
+            clsList.insert(0, _VirtualListRowOverlay)
 
     def get_profile_path(self, filename=None):
         profile = config.conf["YoutubePlus"].get("activeProfile", "default")
@@ -368,8 +374,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         
     def terminate(self):
         log.info("YoutubePlus addon terminating.")
-        api.setFocusObject = originalSetFocusObject
-        virtualBuffers.VirtualBuffer._handleUpdate = originalVirtualBufferHandleUpdate
         self.stopChatMonitoring(silent=True)
         self._voice_profile.release()
         self._stop_indicator()
@@ -456,7 +460,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 return source_func()
             except Exception:
                 return None
-        url_from_window = _search_source(api.getCurrentURL)
+        url_from_window = _search_source(getFocusedURL)
         url_from_window = self._normalize_youtube_url(url_from_window)
         if url_from_window and self.is_youtube_url(url_from_window):
             if self._is_specific_youtube_url(url_from_window):
@@ -561,75 +565,139 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
              return None
         return self._clean_youtube_url(url)
 
-    def _get_ydl_instance(self, extra_opts=None):
+    @staticmethod
+    def _cookies_from_browser_option(cookie_mode):
+        """The yt-dlp "cookiesfrombrowser" value for a saved cookie method, or None when cookies are not used."""
+        if cookie_mode == 'firefox':
+            # Cookies from every Firefox container.
+            return ('firefox',)
+        if cookie_mode == 'firefox-no-container':
+            # Only cookies that are not inside a Firefox container. With several containers holding
+            # cookies for the same site, taking all of them can mix up accounts and break the sign-in.
+            return ('firefox', None, None, 'none')
+        return None
+
+    def _get_ydl_instance(self, extra_opts=None, full_formats=False):
         """
         Creates and configures a yt_dlp.YoutubeDL instance.
         This method is now the single source of truth for cookie management.
+        `full_formats` is for downloads, which need real format URLs: it enables the JavaScript runtime that
+        solves YouTube's challenges. Everything else (video info, comments, chapters, ...) only reads a
+        video's details, so it skips YouTube's player script and that solving.
         """
         ydl_opts = {
             'quiet': True,
             'no_warnings': True,
-                'logger': _SilentLogger(),
-            'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+                'logger': _SilentLogger(expect_no_formats=not full_formats),
         }
         cookie_mode = config.conf["YoutubePlus"].get("cookieMode", "none")
-        browser_to_use = None
-        temp_cookie_file = None
-        if cookie_mode != 'none':
-            browser_to_use = cookie_mode.lower() 
-            log.debug(f"Cookie mode set to: {browser_to_use}")
+        cookies_from_browser = self._cookies_from_browser_option(cookie_mode)
+        if cookies_from_browser:
+            # The Python API option is "cookiesfrombrowser" (--cookies-from-browser is only the command-line
+            # spelling); any other key is silently ignored by yt-dlp.
+            ydl_opts['cookiesfrombrowser'] = cookies_from_browser
+        elif cookie_mode != 'none':
+            log.warning("YoutubePlus: cookie mode '%s' is not supported any more; continuing without cookies.", cookie_mode)
+        if full_formats:
+            # YouTube needs a JavaScript runtime plus the yt-dlp-ejs component to give out format URLs. yt-dlp
+            # enables only deno by default, so the QuickJS executable shipped with the add-on's libraries
+            # is enabled explicitly.
+            qjs_path = os.path.join(archLibPath, "qjs.exe")
+            if os.path.isfile(qjs_path):
+                ydl_opts['js_runtimes'] = {'quickjs': {'path': qjs_path}}
         else:
-            log.debug("Cookie mode is 'none' - proceeding without cookies")
-        if browser_to_use:
-            try:
-                log.debug(f"Attempting to use cookies from browser: {browser_to_use}")
-                ydl_opts['cookies_from_browser'] = (browser_to_use,) 
-            except Exception as e:
-                log.warning(f"Could not set cookies_from_browser for {browser_to_use}: {e}")
-                try:
-                    from yt_dlp.cookies import extract_cookies_from_browser
-                    from yt_dlp.utils import YoutubeDLError
-                    import tempfile
-                    log.debug(f"Attempting manual cookie extraction from {browser_to_use}")
-                    jar = extract_cookies_from_browser(browser_to_use)
-                    if jar and len(jar) > 0:
-                        tmp = tempfile.NamedTemporaryFile(
-                            prefix='yt_cookies_',
-                            delete=False,
-                            suffix='.txt',
-                            mode='w'
-                        )
-                        temp_cookie_file = tmp.name
-                        jar.filename = temp_cookie_file
-                        jar.save(temp_cookie_file, ignore_discard=True, ignore_expires=True)
-                        tmp.close()
-                        ydl_opts['cookiefile'] = temp_cookie_file
-                        log.debug(f"Successfully wrote browser cookies to temporary file: {temp_cookie_file}")
-                    else:
-                        log.warning(f"No cookies found in {browser_to_use}")
-                except (YoutubeDLError, FileNotFoundError, PermissionError) as extract_error:
-                    log.error(f"Cookie extraction workaround failed for {browser_to_use}: {extract_error}")
-                except Exception as unexpected_error:
-                    log.exception(f"Unexpected error during cookie extraction: {unexpected_error}")
+            # Measured: solving the challenges costs several seconds on every video extraction and is not
+            # needed to read a video's details. Without formats yt-dlp would stop with "Requested format is
+            # not available", which ignore_no_formats_error turns off.
+            ydl_opts['extractor_args'] = {'youtube': {'player_skip': ['js']}}
+            ydl_opts['ignore_no_formats_error'] = True
         if extra_opts:
+            extra_opts = dict(extra_opts)
+            # Merge extractor arguments per extractor instead of letting one dict replace the other.
+            extractor_args = dict(ydl_opts.get('extractor_args', {}))
+            extractor_args.update(extra_opts.pop('extractor_args', None) or {})
             ydl_opts.update(extra_opts)
-        ydl = yt_dlp.YoutubeDL(ydl_opts)
-        if temp_cookie_file:
-            original_close = ydl.__exit__
-            def cleanup_close(*args, **kwargs):
-                try:
-                    result = original_close(*args, **kwargs)
-                    if temp_cookie_file and os.path.exists(temp_cookie_file):
-                        os.remove(temp_cookie_file)
-                        log.debug(f"Cleaned up temporary cookie file: {temp_cookie_file}")
-                    return result
-                except Exception as e:
-                    log.warning(f"Failed to cleanup temp cookie file: {e}")
-            ydl.__exit__ = cleanup_close
-        return ydl
+            if extractor_args:
+                ydl_opts['extractor_args'] = extractor_args
+        return yt_dlp.YoutubeDL(ydl_opts)
+
+    def test_cookies_async(self, browser, callback):
+        """
+        Checks, off the main thread, that cookies can be loaded from `browser` the same way the add-on loads
+        them, then calls `callback(report_text)` on the main thread.
+        """
+        def work():
+            try:
+                report = self._build_cookie_report(browser)
+            except Exception:
+                log.exception("YoutubePlus: the cookie check failed unexpectedly.")
+                # Translators: Shown when the cookie check itself crashed; the details are in the NVDA log.
+                report = _("The cookie check failed unexpectedly. Please check the NVDA log for details.")
+            wx.CallAfter(callback, report)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _build_cookie_report(self, browser):
+        """Loads cookies exactly as _get_ydl_instance does and describes the outcome. Cookie values are never reported."""
+        messages = []
+
+        class _Capture:
+            def debug(self, msg):
+                messages.append(str(msg))
+            info = warning = error = debug
+
+        try:
+            from yt_dlp import dependencies as ytdlp_dependencies
+            sqlite_ok = getattr(ytdlp_dependencies, 'sqlite3', None) is not None
+        except Exception:
+            sqlite_ok = False
+        cookies = []
+        failure = None
+        try:
+            with yt_dlp.YoutubeDL({'quiet': True, 'logger': _Capture(), 'cookiesfrombrowser': self._cookies_from_browser_option(browser)}) as probe:
+                cookies = list(probe.cookiejar)
+        except Exception as e:
+            failure = str(e) or e.__class__.__name__
+            log.debug("YoutubePlus: the cookie check could not load cookies.", exc_info=True)
+        site_cookies = [c for c in cookies if 'youtube.com' in (c.domain or '') or 'google.com' in (c.domain or '')]
+        sign_in_names = sorted({c.name for c in site_cookies} & {'SID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID', 'LOGIN_INFO'})
+        # Translators: Cookie check report. Words shown for a yes/no answer.
+        yes_no = _("Yes") if sqlite_ok else _("No")
+        lines = [
+            # Translators: Cookie check report line. {browser} is the browser name.
+            _("Browser: {browser}").format(browser=browser),
+            # Translators: Cookie check report line. {answer} is Yes or No: whether yt-dlp can read browser cookie databases.
+            _("SQLite support in yt-dlp: {answer}").format(answer=yes_no),
+            # Translators: Cookie check report line. {count} is the number of cookies loaded from the browser.
+            _("Cookies loaded: {count}").format(count=len(cookies)),
+            # Translators: Cookie check report line. {count} is the number of cookies that belong to YouTube or Google.
+            _("YouTube or Google cookies: {count}").format(count=len(site_cookies)),
+            # Translators: Cookie check report line. {names} lists the names of sign-in cookies found, or says none.
+            _("Sign-in cookies found: {names}").format(names=", ".join(sign_in_names) if sign_in_names else _("none")),
+            "",
+        ]
+        if failure:
+            # Translators: Cookie check result. {error} is the reason yt-dlp gave.
+            lines.append(_("Result: cookies could not be loaded. {error}").format(error=failure))
+        elif not cookies:
+            # Translators: Cookie check result when the browser had no cookies for yt-dlp to read.
+            lines.append(_("Result: no cookies were loaded."))
+        elif not sign_in_names:
+            # Translators: Cookie check result when cookies were read but the user is not signed in to YouTube in that browser.
+            lines.append(_("Result: cookies were loaded, but no YouTube sign-in cookies were found. Sign in to YouTube in this browser first."))
+        else:
+            # Translators: Cookie check result when everything needed was found.
+            lines.append(_("Result: cookies were loaded and YouTube sign-in cookies are present."))
+        if messages:
+            lines.append("")
+            # Translators: Cookie check report heading, followed by messages from yt-dlp.
+            lines.append(_("Messages from yt-dlp:"))
+            lines.extend(m[:300] for m in messages[-15:])
+        report = "\n".join(lines)
+        log.debug("YoutubePlus: cookie check report:\n%s", report)
+        return report
 
     @utils.retry_on_network_error(retries=3, delay=5)
-    def get_video_info(self, url_or_id, extra_opts=None, fetch_channel_details=False):
+    def get_video_info(self, url_or_id, extra_opts=None, fetch_channel_details=False, full_formats=False):
         """
         Fetches information using yt-dlp.
         Now with corrected logic to prevent infinite playlist fetching.
@@ -650,7 +718,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         else:
             extra_opts['noplaylist'] = True
         try:
-            with self._get_ydl_instance(extra_opts=extra_opts) as ydl:
+            with self._get_ydl_instance(extra_opts=extra_opts, full_formats=full_formats) as ydl:
                 info = ydl.extract_info(url_or_id, download=False)
             return info
         except DownloadError as e:
@@ -664,12 +732,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         except Exception:
             raise
             
-    @utils.retry_on_network_error(retries=3, delay=5)
-    def get_channel_videos(self, channel_url, detailed_fetch=False, channel_name_override=None):
-        """
-        Fetches videos from a channel URL.
-        Can receive a channel_name_override to ensure consistency.
-        """
+    def _channel_fetch_opts(self, detailed_fetch=False):
+        """yt-dlp options used for every channel tab fetch."""
         fetch_count = config.conf["YoutubePlus"].get("playlist_fetch_count", 20)
         ydl_opts = {
             'quiet': True,
@@ -681,11 +745,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         }
         if not detailed_fetch:
             ydl_opts['extract_flat'] = 'in_playlist'
+        return ydl_opts
+
+    @utils.retry_on_network_error(retries=3, delay=5)
+    def get_channel_videos(self, channel_url, detailed_fetch=False, channel_name_override=None, ydl=None):
+        """
+        Fetches videos from a channel URL.
+        Can receive a channel_name_override to ensure consistency.
+        `ydl`, if given, is a YoutubeDL instance built with _channel_fetch_opts(detailed_fetch)
+        that the caller keeps open and reuses, so a long run (the feed update) creates the
+        instance, and loads browser cookies when that is enabled, only once.
+        """
         try:
             with open(os.devnull, 'w') as devnull:
                 with redirect_stderr(devnull):
-                    with self._get_ydl_instance(extra_opts=ydl_opts) as ydl:
+                    if ydl is not None:
                         playlist_info = ydl.extract_info(channel_url, download=False)
+                    else:
+                        with self._get_ydl_instance(extra_opts=self._channel_fetch_opts(detailed_fetch)) as own_ydl:
+                            playlist_info = own_ydl.extract_info(channel_url, download=False)
         except (DownloadError, ExtractorError) as e:
             if "The channel is not currently live" in str(e) or "does not have a" in str(e):
                 return []
@@ -743,7 +821,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self._indicator_stop_event.wait(0.5)
                 continue
             if mode == 'beep':
-                tones.beep(440, 100)
+                try:
+                    tones.beep(440, 100)
+                except Exception:
+                    # A failing beep must not end the indicator thread.
+                    log.exception("YoutubePlus: the progress beep failed.")
                 self._indicator_stop_event.wait(2.5)
             elif mode == 'sound':
                 try:
@@ -754,17 +836,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self._indicator_stop_event.wait(1)
             else:
                 self._indicator_stop_event.wait(1)
-        
+
     def _start_indicator(self):
         """Starts the progress indicator thread."""
         self._indicator_stop_event.clear()
         self._pause_indicator_event.clear()
         threading.Thread(target=self._progress_indicator_worker, daemon=True).start()
-        
+
     def _stop_indicator(self):
         """Stops the progress indicator thread."""
         self._indicator_stop_event.set()
-        
+
     def _pause_indicator(self):
         """Pauses the progress indicator."""
         self._pause_indicator_event.set()
@@ -1289,6 +1371,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         for msg_obj in new_messages_batch:
                             speak_text = f"{msg_obj['author']}: {msg_obj['message']}"
                             wx.CallAfter(self._speak_chat_message, speak_text, msg_obj['type'] in CHAT_ALERTS)
+                    else:
+                        # Automatic reading is off, so an alert sound alone would be a mystery: say what it is about.
+                        for msg_obj in new_messages_batch:
+                            if msg_obj['type'] in CHAT_ALERTS and config.conf["YoutubePlus"].get(CHAT_ALERTS[msg_obj['type']][0], True):
+                                wx.CallAfter(self._speak_chat_message, f"{msg_obj['author']}: {msg_obj['message']}", True)
             except Exception as e:
                 if stop_event.is_set():
                     # Errors raised while this session is being torn down are expected.
@@ -1324,7 +1411,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         otherwise, so NVDA's private trigger mapping exists no longer than needed.
         """
         wanted = ""
-        if self.active and config.conf["YoutubePlus"].get("autoSpeak", True):
+        alerts_on = any(config.conf["YoutubePlus"].get(alert[0], True) for alert in CHAT_ALERTS.values())
+        if self.active and (config.conf["YoutubePlus"].get("autoSpeak", True) or alerts_on):
             wanted = config.conf["YoutubePlus"].get("voiceProfile", "")
         if not wanted:
             self._voice_profile.release()
@@ -1501,7 +1589,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         except Exception as e:
             log.error(f"Failed to save search history: {e}")
 
-    def add_item_to_favorites_worker(self, url):
+    def add_item_to_favorites_worker(self, url, category_id=None):
         """Worker to handle adding a favorite in the background with file lock and dialog refresh."""
         # Translators: Status message shown when a video is being added to the favorites list.
         ui.message(_("Adding to favorites..."))
@@ -1528,11 +1616,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     "channel_url": info.get('channel_url'),
                     "duration_str": self._format_duration_verbose(info.get('duration', 0)),
                     "upload_date": info.get('upload_date', ''),
-                    "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "category_id": category_id
                 }
                 favorites.append(new_item)
                 self._save_json_list(fav_video_path, favorites)
-            self._notify_callbacks("fav_video_updated", {"action": "add"})
+            self._notify_callbacks("fav_video_updated", {"action": "add", "category_id": category_id})
             # Translators: Success message shown after a video has been successfully added to the favorites list.
             # {title} is the name of the video.
             self._notify_success(_("Added '{title}' to favorites.").format(title=new_item['title']))
@@ -1781,7 +1870,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         finally:
             self._stop_indicator()
 
-    def add_to_watchlist_worker(self, url, mark_seen=False):
+    def add_to_watchlist_worker(self, url, mark_seen=False, category_id=None):
         self._start_indicator()
         try:
             info = self.get_video_info(url)
@@ -1803,7 +1892,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         "channel_url": info.get('channel_url'),
                         "duration_str": self._format_duration_verbose(info.get('duration', 0)),
                         "upload_date": info.get('upload_date', ''),
-                        "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "category_id": category_id
                     }
                     watchlist.append(new_item)
                     self._save_json_list(watchlist_path, watchlist)
@@ -1812,7 +1902,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if mark_seen:
                 self.mark_videos_as_seen(video_id, notify=True)
             else:
-                self._notify_callbacks("watch_list_updated", {"action": "add"})
+                self._notify_callbacks("watch_list_updated", {"action": "add", "category_id": category_id})
         except Exception as e:
             log.error(f"Add to watchlist worker error: {e}")
             # Translators: Error message shown when the add-on fails to save the video to the Watch List file.
@@ -2147,6 +2237,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.backup_profile(auto=True)
         self.is_long_task_running = True
         self._update_aborted = False
+        feed_stack = ExitStack()
         try:
             db_path = self.get_profile_path("subscription.db")
             if not silent: self._start_indicator()
@@ -2164,7 +2255,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         # Translators: Message shown when the user tries to update the feed but hasn't subscribed to any channels.
                         wx.CallAfter(ui.message, _("No channels to update."))
                     self._notify_callbacks("subscriptions_updated")
+                    con.close()
                     return
+                feed_ydl = feed_stack.enter_context(self._get_ydl_instance(extra_opts=self._channel_fetch_opts()))
                 total_tasks = sum(len(c[2].split(',')) for c in subscribed_channels if c[2])
                 current_task = 0
                 new_videos_to_cache = []
@@ -2183,7 +2276,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                             progress_data = {"current": current_task, "total": total_tasks, "message": progress_message}
                             wx.CallAfter(self._notify_callbacks, progress_topic, progress_data)
                         try:
-                            latest_videos = self.get_channel_videos(f"{channel_url}/{content_type}")
+                            latest_videos = self.get_channel_videos(f"{channel_url}/{content_type}", ydl=feed_ydl)
                             if latest_videos:
                                 for video in latest_videos:
                                     video_id = video.get('id')
@@ -2227,11 +2320,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         wx.CallAfter(ui.message, _("No new videos found."))
             self._notify_callbacks("subscriptions_updated")
         except Exception as e:
-            log.warning("Error updating subscription feed.", e)
+            log.exception("Error updating subscription feed.")
             if progress_topic:
                 # Translators: Error message shown if the update process fails due to an unexpected error.
                 wx.CallAfter(self._notify_callbacks, progress_topic, {"message": _("Error updating feed."), "current": 1, "total": 1})
         finally:
+            feed_stack.close()
             self.is_long_task_running = False
             self._update_aborted = False
             if not silent: self._stop_indicator()
@@ -2550,7 +2644,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 opts['outtmpl'] = output_template
             wx.CallAfter(self._notify_callbacks, "download_started", {'title': title})
             try:
-                with self._get_ydl_instance(extra_opts=opts) as ydl:
+                with self._get_ydl_instance(extra_opts=opts, full_formats=True) as ydl:
                     ydl.download([url])
                 if not self._download_cancelled:
                     wx.CallAfter(self._notify_callbacks, "download_progress", {'status': 'complete'})
@@ -2569,7 +2663,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     log.warning("Audio-only format not found. Falling back to video format 18.")
                     fallback_opts = opts.copy()
                     fallback_opts['format'] = '18'
-                    with self._get_ydl_instance(extra_opts=fallback_opts) as ydl:
+                    with self._get_ydl_instance(extra_opts=fallback_opts, full_formats=True) as ydl:
                         ydl.download([url])
                     wx.CallAfter(self._notify_callbacks, "download_progress", {'status': 'complete'})
                     # Translators: Success message shown when the download finished by using a video format as a fallback for audio.
@@ -2704,7 +2798,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 dialog_title = _("Search Results for '{query}'").format(query=query)
                 wx.CallAfter(self._show_search_results, results_list, dialog_title, source_dialog, forced_type)
         except Exception as e:
-            log.warning("Failed to perform Youtube for '%s'", query, e)
+            log.warning("Failed to perform Youtube for '%s': %s", query, e)
             # Translators: Error message shown when an error occurs during the YouTube search process.
             wx.CallAfter(ui.message, _("Failed to perform search."))
         finally:
@@ -2915,7 +3009,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self._notify_delete(_("Clearing complete. All {count} videos were deleted.").format(count=rows_deleted))
                 self._notify_callbacks("subscriptions_updated")
             except Exception as e:
-                log.error("Failed to prune all videos from database.", e)
+                log.exception("Failed to prune all videos from database.")
                 # Translators: Error message shown if the process of deleting all videos from the database fails due to a technical issue.
                 wx.CallAfter(ui.message, _("An error occurred while clearing all videos."))
 
@@ -3088,9 +3182,60 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if handler:
             handler()
 
+    def _choose_category(self, kind):
+        """
+        Main thread. Asks which category a video goes to; `kind` is 'fav' (Favorite Videos) or 'watch' (Watch List).
+        Returns the category id, None for the main list (also when asking is off or there are no categories),
+        or False when the user cancelled.
+        """
+        if not config.conf["YoutubePlus"].get("askCategoryOnAdd", True):
+            return None
+        if kind == 'fav':
+            categories_file, last_key = "fav_video_categories.json", "favVideoLastCatId"
+            # Translators: Title of the dialog that asks which category a video is added to.
+            title = _("Add to Favorite Videos")
+            # Translators: Name of the main (uncategorized) list of Favorite Videos.
+            default_label = _("Videos")
+        else:
+            categories_file, last_key = "watch_list_categories.json", "watchListLastCatId"
+            # Translators: Title of the dialog that asks which category a video is added to.
+            title = _("Add to Watch List")
+            # Translators: Name of the main (uncategorized) Watch List.
+            default_label = _("Watch List")
+        categories = sorted(self._load_json_list(self.get_profile_path(categories_file)), key=lambda c: c.get("position", 0))
+        if not categories:
+            return None
+        choices = [(c["id"], c["name"]) for c in categories] + [(None, default_label)]
+        last_category = config.conf["YoutubePlus"].get(last_key, "__default__")
+        default_index = len(choices) - 1
+        for index, (category_id, _name) in enumerate(choices):
+            if category_id == last_category:
+                default_index = index
+        gui.mainFrame.prePopup()
+        try:
+            dialog = CategoryChoiceDialog(gui.mainFrame, title, choices, default_index)
+            result = dialog.ShowModal()
+            category_id, dont_ask_again = dialog.GetValues()
+            dialog.Destroy()
+        finally:
+            gui.mainFrame.postPopup()
+        if result != wx.ID_OK:
+            return False
+        if dont_ask_again:
+            config.conf["YoutubePlus"]["askCategoryOnAdd"] = False
+        return category_id
+
+    def add_video_with_category(self, kind, url, **worker_kwargs):
+        """Main thread. Asks for the category if needed, then adds the video in the background."""
+        category_id = self._choose_category(kind)
+        if category_id is False:
+            return
+        worker = self.add_item_to_favorites_worker if kind == 'fav' else self.add_to_watchlist_worker
+        threading.Thread(target=worker, args=(url,), kwargs=dict(worker_kwargs, category_id=category_id), daemon=True).start()
+
     def _on_add_to_video_fav(self, url):
         """Starts the worker to add the URL to video favorites."""
-        threading.Thread(target=self.add_item_to_favorites_worker, args=(url,), daemon=True).start()
+        self.add_video_with_category('fav', url)
         
     def _on_add_to_channel_fav(self, url):
         """Starts the worker to add the URL to channel favorites."""
@@ -3106,7 +3251,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         
     def _on_add_to_watchList(self, url):
         """Starts the worker to add the URL to watch list."""
-        threading.Thread(target=self.add_to_watchlist_worker, args=(url,), daemon=True).start()
+        self.add_video_with_category('watch', url)
 
     @script(description=_("Show subscription feed dialog."))
     def script_showSubDialog(self, gesture):
@@ -3213,7 +3358,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self._start_indicator()
         try:
             self.is_long_task_running = True
-            info = self.get_video_info(url)
+            info = self.get_video_info(url, full_formats=True)
             # Translators: Fallback title used when the video title cannot be retrieved for subtitle download.
             title = info.get('title', _("Unknown Video"))
             subtitles = info.get('subtitles', {})
@@ -3311,7 +3456,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 opts['writeautomaticsub'] = True
             else:
                 opts['writesubtitles'] = True
-            with self._get_ydl_instance(extra_opts=opts) as ydl:
+            with self._get_ydl_instance(extra_opts=opts, full_formats=True) as ydl:
                 ydl.download([url])
             if sub_format == "txt":
                 import glob
@@ -3404,3 +3549,28 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         "kb:h": "displayHelp",
         "kb:g": "describeThumbnail"
     }
+
+class _VirtualListRowOverlay(NVDAObjects.NVDAObject):
+    """
+    Overlay for the rows of the add-on's lists. The dialogs have no status bar, so NVDA+End has nothing useful to
+    say there; it reports the position of the current row instead, like "Report object position information".
+    """
+
+    @script(
+        # Translators: Input help description of NVDA+End on a row of one of the add-on's lists.
+        description=_("Reports the position of the current row in the list."),
+        gestures=["kb(desktop):NVDA+end", "kb(laptop):NVDA+shift+end"]
+    )
+    def script_reportListPosition(self, gesture):
+        try:
+            list_ctrl = VirtualListCtrl.find_by_handle(self.windowHandle)
+            row = list_ctrl.GetFirstSelected()
+            total = list_ctrl.GetItemCount()
+        except Exception:
+            row, total = -1, 0
+        if row == -1 or not total:
+            # Translators: Reported by NVDA+End in a list of the add-on when no row is selected.
+            ui.message(_("No row selected."))
+            return
+        # Translators: Position of the current row in a list, as reported by NVDA+End. {index} is the row number, {total} the number of rows.
+        ui.message(_("{index} of {total}").format(index=row + 1, total=total))

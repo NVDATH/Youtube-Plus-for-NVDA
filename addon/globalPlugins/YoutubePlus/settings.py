@@ -8,6 +8,7 @@
 
 import wx
 import gui
+import ui
 import config
 import os
 import globalVars
@@ -158,6 +159,10 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
         except ValueError:
             self.intervalCombo.SetSelection(0)
 
+        # Translators: Label for a checkbox. When checked, adding a video to Favorite Videos or the Watch List first asks which category to use.
+        self.askCategoryCheck = sHelper.addItem(wx.CheckBox(self, label=_("Ask which cate&gory to use when adding a video to favorites or the watch list")))
+        self.askCategoryCheck.SetValue(config.conf["YoutubePlus"].get("askCategoryOnAdd", True))
+
         sHelper.addItem(wx.StaticLine(self, style=wx.LI_HORIZONTAL), flag=wx.EXPAND | wx.TOP | wx.BOTTOM, border=5)
 
         # Translators: Label for a checkbox to toggle automatic reading of new live chat messages.
@@ -178,7 +183,6 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
             self.voiceProfileCombo.SetSelection(self._voiceProfileNames.index(current_voice_profile))
         except ValueError:
             self.voiceProfileCombo.SetSelection(0)
-        self.voiceProfileCombo.Enable(self.autoSpeak.GetValue())
         self.autoSpeak.Bind(wx.EVT_CHECKBOX, self.on_auto_speak_toggled)
 
         # Translators: Label for a list of checkboxes choosing which live chat events play an alert sound.
@@ -194,6 +198,8 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
             i for i, key in enumerate(self._alertKeys) if config.conf["YoutubePlus"].get(key, True)
         ]
         self.alertList.SetSelection(0)
+        self.alertList.Bind(wx.EVT_CHECKLISTBOX, self.on_auto_speak_toggled)
+        self._update_voice_profile_state()
 
         # Translators: Label for a setting to set the live chat refresh rate in seconds.
         sHelper.addItem(wx.StaticText(self, label=_("&Live chat refresh interval (seconds):")))
@@ -201,7 +207,7 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
 
         # Translators: Label for a setting to set the maximum number of messages stored in the chat history.
         sHelper.addItem(wx.StaticText(self, label=_("Message &history limit (live chat):")))
-        self.messageLimitSpin = sHelper.addItem(wx.SpinCtrl(self, min=100, max=20000, initial=config.conf["YoutubePlus"].get("messageLimit", 5000)))
+        self.messageLimitSpin = sHelper.addItem(wx.SpinCtrl(self, min=100, max=200000, initial=config.conf["YoutubePlus"].get("messageLimit", 50000)))
         
         sHelper.addItem(wx.StaticLine(self, style=wx.LI_HORIZONTAL), flag=wx.EXPAND | wx.TOP | wx.BOTTOM, border=5)
         
@@ -231,25 +237,22 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
         sHelper.addItem(wx.StaticText(self, label=_("&Cookie method (Experimental - may not work):")))
         cookie_choices = [
             _("Do not use cookies (Default)"),
-            _("Chrome"),
-            _("Firefox"),
-            _("Edge"),
-            _("Opera"),
-            _("Brave"),
-            _("Vivaldi")
+            # Translators: Cookie method: read the cookies of every Firefox container.
+            _("Firefox (all containers)"),
+            # Translators: Cookie method: read only the Firefox cookies that are not inside a container. Use it when several containers hold YouTube cookies and sign-in fails.
+            _("Firefox (cookies outside containers only)"),
         ]
         self.cookieModeCombo = sHelper.addItem(wx.ComboBox(self, choices=cookie_choices, style=wx.CB_READONLY))
         cookie_map = {
             'none': 0,
-            'chrome': 1,
-            'firefox': 2,
-            'edge': 3,
-            'opera': 4,
-            'brave': 5,
-            'vivaldi': 6
+            'firefox': 1,
+            'firefox-no-container': 2,
         }
         current_cookie_mode = config.conf["YoutubePlus"].get("cookieMode", "none")
         self.cookieModeCombo.SetSelection(cookie_map.get(current_cookie_mode, 0))
+        # Translators: Button that checks whether cookies can be read from the selected browser.
+        self.verifyCookiesBtn = sHelper.addItem(wx.Button(self, label=_("Verif&y cookies...")))
+        self.verifyCookiesBtn.Bind(wx.EVT_BUTTON, self.on_verify_cookies)
         #"""
         
         sHelper.addItem(wx.StaticLine(self, style=wx.LI_HORIZONTAL), flag=wx.EXPAND | wx.TOP | wx.BOTTOM, border=5)
@@ -367,8 +370,12 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
             (wx.ACCEL_ALT, ord('D'), toggle_format_pane_id),
         ]))
 
+    def _update_voice_profile_state(self):
+        # The voice profile is used for automatic reading and for the messages read with an alert sound.
+        self.voiceProfileCombo.Enable(self.autoSpeak.GetValue() or bool(self.alertList.CheckedItems))
+
     def on_auto_speak_toggled(self, event):
-        self.voiceProfileCombo.Enable(self.autoSpeak.GetValue())
+        self._update_voice_profile_state()
         event.Skip()
 
     def on_toggle_format_pane(self, event):
@@ -454,6 +461,7 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
         config.conf["YoutubePlus"]["contentTypesToFetch"] = content_types
 
         config.conf["YoutubePlus"]["autoSpeak"] = self.autoSpeak.GetValue()
+        config.conf["YoutubePlus"]["askCategoryOnAdd"] = self.askCategoryCheck.GetValue()
         voice_profile_index = self.voiceProfileCombo.GetSelection()
         if 0 <= voice_profile_index < len(self._voiceProfileNames):
             config.conf["YoutubePlus"]["voiceProfile"] = self._voiceProfileNames[voice_profile_index]
@@ -470,12 +478,8 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
         #"""
         selection_map_cookie = {
             0: 'none',
-            1: 'chrome',
-            2: 'firefox',
-            3: 'edge',
-            4: 'opera',
-            5: 'brave',
-            6: 'vivaldi'
+            1: 'firefox',
+            2: 'firefox-no-container',
         }
         config.conf["YoutubePlus"]["cookieMode"] = selection_map_cookie.get(self.cookieModeCombo.GetSelection(), 'none')
         #"""
@@ -504,6 +508,33 @@ class YoutubePlusSettingsPanel(gui.settingsDialogs.SettingsPanel):
                 logging.info("User selected cookie file: %s", path)
                 self.cookieFileTextCtrl.SetValue(path)
         
+    def on_verify_cookies(self, event):
+        browser = {0: 'none', 1: 'firefox', 2: 'firefox-no-container'}.get(self.cookieModeCombo.GetSelection(), 'none')
+        if browser == 'none':
+            gui.messageBox(
+                # Translators: Shown when the user asks to verify cookies but no browser is selected.
+                _("Select Firefox as the cookie method first."),
+                # Translators: Title of the cookie check result dialog.
+                _("Verify cookies"),
+                wx.OK | wx.ICON_INFORMATION,
+                self
+            )
+            return
+        if not GlobalPlugin.instance:
+            return
+        self.verifyCookiesBtn.Disable()
+        # Translators: Spoken when the cookie check starts.
+        ui.message(_("Checking cookies..."))
+        GlobalPlugin.instance.test_cookies_async(browser, self._show_cookie_report)
+
+    def _show_cookie_report(self, report):
+        try:
+            self.verifyCookiesBtn.Enable()
+            gui.messageBox(report, _("Verify cookies"), wx.OK | wx.ICON_INFORMATION, self)
+        except RuntimeError:
+            # The settings dialog was closed while the check was running.
+            pass
+
     def onBrowse(self, event):
         logging.debug("Opening directory dialog for export path.")
         with wx.DirDialog(self, message=_("Select default folder to export files"), style=wx.DD_DEFAULT_STYLE) as dlg:
