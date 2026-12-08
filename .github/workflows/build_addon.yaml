@@ -48,7 +48,7 @@ jobs:
           path: "*.nvda-addon"
           archive: false
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload test build - pot file (manual run only)
         if: github.event_name == 'workflow_dispatch'
@@ -57,7 +57,7 @@ jobs:
           path: "*.pot"
           archive: false
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
       - name: Extract Changelog
         if: github.event_name == 'push'
