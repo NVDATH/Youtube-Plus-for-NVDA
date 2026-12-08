@@ -34,12 +34,14 @@ Press **NVDA+Y** to enter YoutubePlus command mode, then press one of the follow
 * u: (open User Profile Manager) — Opens the User Profile management window
 * l: (show comment) — Displays comments (details explained below)
 * shift+l: (stop monitor live chat) — Stops live chat monitoring
-* r: (toggle automatic reading live chat) — Toggles automatic speech for incoming live chat messages
+* r: (toggle automatic reading live chat) — Toggles automatic speech for incoming live chat messages (when a Voice profile is used, it also stops the chat voice at once)
 * v: (show live chat) — Reopens the live chat window if you closed it while the stream is still active
 * y: (open YoutubePlus settings dialog) quick open NVDA settings then focus at YoutubePlus category.
 * h: (help) — Opens a window listing all available shortcuts
 
 **Note:** For commands that act on a video directly, the add-on first checks the browser window you have open. If a YouTube video page is active, it uses that video's URL. If no video page is open, it checks the clipboard for a YouTube URL.
+
+**In every list of the add-on:** press NVDA+End (NVDA+Shift+End with the laptop layout) to hear the position of the current row, for example "23 of 67". A cell whose text is too long to be shown completely ends with "(more...)"; read the full text in the read-only box beside the list.
 
 ## Feature Details and Commands
 
@@ -58,6 +60,8 @@ The add-on checks the currently open browser page first. If it is a YouTube vide
 Most commands work with any type of YouTube URL, since the add-on can derive the needed information. For example, if you are on a video page and choose "Add to Favorite Channels," the add-on can extract the channel URL automatically. The same applies to subscribing to a channel.
 
 The only exception is playlists — you must have a YouTube playlist page open, or have a valid YouTube playlist URL copied to the clipboard.
+
+When you add a video to **Favorite Videos** or the **Watch List** and you have created categories in that tab, a dialog asks which category to use; the one you used last is preselected. Tick **Do not ask again** to always add to the main list, as before. The question can be turned back on in the Settings. It appears for this menu, the **Action** menu, the Quick Action and the **Add new ... from clipboard** buttons, and never when you have no categories.
 
 ### d: (download video/audio)
 
@@ -255,7 +259,7 @@ Additional buttons in this window:
 
 * **Mark as seen (Alt+S)** — removes the video from the list; Delete key also works
 * **Add new Subscription from clipboard URL (Alt+N)** — subscribes to a channel using the URL copied to the clipboard
-* **Update Feed (Alt+U)** — manually triggers an update for all subscribed channels; the add-on also auto-updates on NVDA startup by default
+* **Update Feed (Alt+U)** — manually triggers an update for all subscribed channels; the add-on also auto-updates on NVDA startup by default When an update finishes while the window is open, the lists are refreshed in place: the focus stays on the same video in every tab (or moves to the next one if the video was marked as seen) and NVDA does not read the row again.
 * **More... (Alt+M)** — opens a submenu with additional options:
     * Mark all in current tab as seen (Ctrl+Delete)  (a)
     * Show all videos (including seen)  (v) — toggles between unseen-only and all videos; the setting is saved automatically
@@ -304,17 +308,43 @@ For currently live videos, press L and the add-on will open a new window display
 
 You can close this window and reopen it later with the V command in the YoutubePlus layer, as long as the stream is still active and NVDA has not been restarted.
 
+Pressing L again on the stream that is already being monitored does not start anything over: it simply opens the live chat window again (or brings it forward if it is already open). If you press L on a different live stream while one is being monitored, the add-on asks you to confirm the switch, then asks whether to save the chat collected so far before it is replaced.
+
 Use the R command to toggle whether NVDA reads new messages aloud as they arrive. This works well for streams with infrequent messages. For high-volume streams, it may be easier to turn auto-read off and scroll through the window manually.
 
 Press Shift+L to stop monitoring chat for the current video.
 
-Three settings directly affect this feature:
+Five settings directly affect this feature:
 
 - **Automatically speak incoming live chat:** When checked, NVDA reads new messages aloud immediately — the same function as the R command, but saved as a default preference.
+- **Voice profile:** Reads incoming live chat messages in the voice settings of one of your NVDA configuration profiles, for example with a different synthesizer. Only available when automatic speaking is enabled. Details below.
+- **Alert sounds for live chat:** Plays a sound when a Super Chat, a Super Sticker or a new member arrives. Works whether or not automatic speaking is enabled. Details below.
 - **Live chat refresh interval:** How often (in seconds) the add-on checks for new messages. Default is 5 seconds.
-- **Message history limit:** The maximum number of messages stored in memory during a session. The live chat window shows only the most recent messages up to this limit (default: 5,000). The add-on keeps all messages in the background for export, up to a maximum of 200,000 to prevent excessive memory use.
+- **Message history limit:** The maximum number of messages stored in memory during a session. The live chat window shows only the most recent messages up to this limit (default: 50,000, up to 200,000). The add-on keeps all messages in the background for export, up to a maximum of 200,000 to prevent excessive memory use.
 
 When a stream ends — or the add-on detects that it has ended — a dialog will automatically appear asking whether you want to export all collected messages. Press Yes to save the chat history as a file.
+
+##### Voice profile
+
+The Voice profile setting lets live chat be read in a different voice from the one NVDA uses for everything else, for example with a different synthesizer such as SAPI 5. To use it, create a profile in NVDA (NVDA menu -> Configuration profiles...) with the synthesizer and voice settings you want for chat, then choose that profile in the YoutubePlus settings. The profile is only used as a source of voice settings: it is never activated, and everything else NVDA says keeps your normal voice. Choose "(None, keep the current voice)" to turn this off.
+
+Chat is read by a separate synthesizer that runs next to NVDA, like media playing in the background. Pressing keys, moving around, or anything NVDA says does not pause, interrupt or cancel it, and the two voices can be heard at the same time, so choose a clearly different voice for chat. Press R in the YoutubePlus layer to stop it at once.
+
+Messages are read one after another. On streams where chat arrives faster than it can be read, only the newest waiting messages are spoken (the 20 most recent ordinary messages); every message remains in the live chat window and in exported chat. Super Chats, Super Stickers and new members are read before ordinary messages and are kept when others are skipped. If NVDA's speech mode is set to off, beeps or on-demand, chat is not read aloud (it is still shown in the live chat window and on a braille display).
+
+##### Alert sounds
+
+Super Chat, Super Sticker and New member (a new member joining the channel) events can each play their own sound when they arrive. Choose which ones in the settings. The sounds are the files `superchat.wav`, `supersticker.wav` and `membership.wav` in the add-on's `sounds` folder; if a file is missing, a beep is played instead. Alerts play whether or not automatic speaking is enabled, so you can hear the alerts without listening to every message. When several events of the same kind arrive together, the sound plays once.
+
+These events appear in the live chat window like other messages, labeled *Super Chat*, *Super Sticker* or *New member*, and they are included in exported chat.
+
+When automatic speaking is **off**, the message that triggered an alert is read aloud right after the sound, in the voice profile if you chose one, so an alert is never a mystery sound. When automatic speaking is on, every message is already read, so nothing is added.
+
+##### Known issues
+
+- The voice profile starts a second synthesizer next to NVDA's own. If it cannot be started, you will hear a message and chat is read in the current voice instead. Some synthesizers may not support running a second instance.
+- Using the same synthesizer driver for NVDA and for the chat voice (for example Vocalizer for both) is not recommended. Some drivers share their engine between instances, and on streams with very fast chat the two voices can interfere with each other: the chat voice may go silent, or NVDA's own speech may be affected. The add-on tries to restart the chat voice by itself. If it stays silent, press R twice (off, then on again); if NVDA's own voice is affected, restart NVDA. Choosing a different synthesizer for the chat profile avoids this.
+- Streams with very fast chat have not been tested thoroughly. If NVDA becomes unresponsive on such a stream, turn off the voice profile, or turn off automatic reading and read the messages in the live chat window instead.
 
 #### Comments / Live chat replay
 
@@ -354,16 +384,20 @@ Access settings via `NVDA -> Preferences -> Settings...` and select the **"Youtu
 - **Items to fetch:** How many items to retrieve per content type when browsing a channel, and for subscription feed updates. Default: 20.
 - **Default content types:** Choose which content types to fetch for newly subscribed channels: Videos, Shorts, and/or Live.
 - **Background update interval:** How often the add-on checks for new content from subscribed channels. Can be disabled or set from 15 minutes to 24 hours. The add-on also auto-updates on every NVDA startup by default.
+- **Ask which category to use when adding a video to favorites or the watch list:** When checked (the default), adding a video to Favorite Videos or the Watch List asks for the category if you have categories. The dialog's **Do not ask again** option unchecks this.
 - **Automatically speak incoming live chat:** When checked, NVDA reads new chat messages aloud as they arrive.
+- **Voice profile:** Choose one of your NVDA configuration profiles to read incoming live chat messages. Only live chat messages use that profile's voice settings (synthesizer, voice, rate, pitch, volume); everything else NVDA says keeps your normal voice, and the profile is never activated globally. Chat is read by a separate synthesizer, so the profile can use a different synthesizer from NVDA's own, and pressing keys or anything NVDA says does not interrupt it. Choose "(None, keep the current voice)" to turn this off. Only available when automatic speaking is enabled. It is also used to read the message of an alert sound when automatic speaking is off.
+- **Alert sounds for live chat:** Choose which live chat events play a sound when they arrive: Super Chat, Super Sticker, and New member. Works whether or not automatic speaking is enabled. When automatic speaking is off, the message that triggered the alert is read aloud after the sound.
 - **Live chat refresh interval:** How often (in seconds) the add-on checks for new messages. Default: 5 seconds.
-- **Message history limit:** Maximum number of chat messages stored in memory during a session.
+- **Message history limit:** Maximum number of chat messages stored in memory during a session. Default: 50,000; up to 200,000.
 - **Default subtitle format:** Subtitle file format for downloads: SRT, VTT, TTML, or TXT (plain text without timecodes)
 - **Download Quality and Format Options (Alt+D):** A collapsible section (collapsed by default — press Alt+D anywhere in the Settings page, or activate it directly, to expand/collapse it) containing:
   - *Preferred video quality:* Best available, or a resolution cap from 2160p down to 360p.
   - *Preferred video container:* MP4, MKV, or WebM.
   - *Preferred audio quality (when converting):* Best available, or a bitrate from 320 down to 96 kbps. Only applies when the audio format below isn't "Best available."
   - *Preferred audio format:* Best available (no conversion, the default — downloads whatever format YouTube already serves, no FFmpeg needed), or convert to MP3, WAV, M4A/AAC, FLAC, Opus, or Vorbis (OGG) — any of these conversions requires FFmpeg, same as video downloads.
-- **Cookie method (Experimental):** Select the browser you are logged into on YouTube. The add-on will extract cookies from that browser to authenticate requests, which may help resolve the "Sign in to confirm you're not a bot" error. Note that this feature is experimental and results vary depending on the browser and system configuration.
+- **Cookie method (Experimental):** Choose where the add-on takes cookies from, which can resolve the "Sign in to confirm you're not a bot" error and lets you reach videos that need your account (for example your own private videos). Options: *Do not use cookies* (default), *Firefox (all containers)* and *Firefox (cookies outside containers only)*. Use the last one if you have several Firefox containers that hold YouTube cookies and sign-in fails. Only Firefox is offered because cookies of Chrome-based browsers cannot be read reliably. Sign in to YouTube in Firefox first.
+  - **Verify cookies:** Checks the selected method without saving it: it reports how many cookies were found, whether YouTube sign-in cookies are present, and any message from yt-dlp. Press Apply to use the method.
 - **Default download and export folder path:** The destination folder for downloaded videos/audio and exported chat.
 - **Backup data now:** Manually backs up all data for the active profile. The add-on also performs an automatic daily backup in the background.
 - **Restore data from backup:** Shows a list of available backups (up to the last 5 days) so you can choose which date to restore from.
@@ -375,6 +409,8 @@ This add-on relies on two main libraries: [pytchat](https://pypi.org/project/pyt
 ### About yt-dlp
 
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) is one of the most powerful open-source tools for downloading video and audio from websites around the world — supporting over 1,000 sites, not just YouTube. It is free, open-source, and actively maintained by a global community, with no ads or malware unlike many browser-based download tools.
+
+YouTube now requires a JavaScript runtime and the yt-dlp-ejs component to prepare video and audio download formats. The add-on includes both (the QuickJS runtime and yt-dlp-ejs) and uses them for downloads. Commands that only read details (video info, comments, chapters) skip this step, which keeps them fast.
 
 That said, please keep the following usage guidelines in mind:
 

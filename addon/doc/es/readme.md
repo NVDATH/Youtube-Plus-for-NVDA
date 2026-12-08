@@ -34,12 +34,14 @@ Presiona **NVDA+Y** para entrar en el modo de comandos de YoutubePlus, y luego p
 * u: (abrir administrador de perfiles de usuario) — Abre la ventana de gestión de perfiles de usuario
 * l: (mostrar comentarios) — Muestra comentarios (detalles explicados abajo)
 * shift+l: (detener monitoreo del chat en vivo) — Detiene el monitoreo del chat en vivo
-* r: (alternar lectura automática del chat en vivo) — Activa/desactiva la lectura automática de los mensajes del chat en vivo entrantes
+* r: (alternar lectura automática del chat en vivo) — Activa/desactiva la lectura automática de los mensajes del chat en vivo entrantes (cuando se usa un perfil de voz, también detiene de inmediato la voz del chat)
 * v: (mostrar chat en vivo) — Vuelve a abrir la ventana del chat en vivo si la cerraste mientras la transmisión seguía activa
 * y: (abrir configuración de YoutubePlus) abre rápidamente la configuración de NVDA y enfoca la categoría YoutubePlus
 * h: (ayuda) — Abre una ventana que enumera todos los atajos disponibles
 
 **Nota:** Para los comandos que actúan directamente sobre un video, el complemento primero revisa la ventana del navegador que tienes abierta. Si hay una página de video de YouTube activa, usa la URL de ese video. Si no hay ninguna página de video abierta, revisa el portapapeles en busca de una URL de YouTube.
+
+**En todas las listas del complemento:** presiona NVDA+Fin (NVDA+Shift+Fin con la distribución de teclado de portátil) para oír la posición de la fila actual, por ejemplo "23 de 67". Una celda cuyo texto es demasiado largo para mostrarse completo termina con "(más...)"; lee el texto completo en el cuadro de solo lectura junto a la lista.
 
 ## Detalles de funciones y comandos
 
@@ -58,6 +60,8 @@ El complemento primero revisa la página del navegador que está abierta actualm
 La mayoría de los comandos funcionan con cualquier tipo de URL de YouTube, ya que el complemento puede derivar la información necesaria. Por ejemplo, si estás en una página de video y eliges "Añadir a canales favoritos," el complemento puede extraer automáticamente la URL del canal. Lo mismo aplica para suscribirse a un canal.
 
 La única excepción son las listas de reproducción — debes tener abierta una página de lista de reproducción de YouTube, o tener copiada en el portapapeles una URL válida de una lista de reproducción de YouTube.
+
+Cuando añades un video a **Videos favoritos** o a la **Lista de seguimiento** y has creado categorías en esa pestaña, un diálogo pregunta qué categoría usar; la última que usaste aparece preseleccionada. Marca **No volver a preguntar** para añadir siempre a la lista principal, como antes. La pregunta se puede volver a activar en la Configuración. Aparece en este menú, en el menú **Acción**, en la Acción rápida y en los botones **Añadir nuevo ... desde el portapapeles**, y nunca cuando no tienes categorías.
 
 ### d: (descargar video/audio)
 
@@ -255,7 +259,7 @@ Botones adicionales en esta ventana:
 
 * **Marcar como visto (Alt+S)** — elimina el video de la lista; la tecla Delete también funciona
 * **Añadir nueva suscripción desde la URL del portapapeles (Alt+N)** — se suscribe a un canal usando la URL copiada en el portapapeles
-* **Actualizar feed (Alt+U)** — activa manualmente una actualización para todos los canales suscritos; el complemento también se actualiza automáticamente al iniciar NVDA de forma predeterminada
+* **Actualizar feed (Alt+U)** — activa manualmente una actualización para todos los canales suscritos; el complemento también se actualiza automáticamente al iniciar NVDA de forma predeterminada. Cuando una actualización termina con la ventana abierta, las listas se refrescan en el mismo lugar: el foco se mantiene en el mismo video en cada pestaña (o pasa al siguiente si el video fue marcado como visto) y NVDA no vuelve a leer la fila.
 * **Más... (Alt+M)** — abre un submenú con opciones adicionales:
     * Marcar todos los de la pestaña actual como vistos (Ctrl+Delete) (a)
     * Mostrar todos los videos (incluidos los vistos) (v) — alterna entre mostrar solo los no vistos y mostrar todos los videos; la configuración se guarda automáticamente
@@ -304,17 +308,43 @@ Para videos actualmente en vivo, presiona L y el complemento abrirá una nueva v
 
 Puedes cerrar esta ventana y volver a abrirla más tarde con el comando V en la capa de YoutubePlus, siempre que la transmisión siga activa y no se haya reiniciado NVDA.
 
+Presionar L de nuevo en la transmisión que ya se está monitoreando no reinicia nada: simplemente vuelve a abrir la ventana del chat en vivo (o la trae al frente si ya está abierta). Si presionas L en una transmisión en vivo distinta mientras se monitorea otra, el complemento te pide confirmar el cambio y luego pregunta si deseas guardar el chat recopilado hasta ahora antes de reemplazarlo.
+
 Usa el comando R para alternar si NVDA lee los mensajes nuevos en voz alta a medida que llegan. Esto funciona bien para transmisiones con mensajes poco frecuentes. Para transmisiones con mucho volumen, puede ser más fácil desactivar la lectura automática y desplazarte por la ventana manualmente.
 
 Presiona Shift+L para detener el monitoreo del chat del video actual.
 
-Tres configuraciones afectan directamente esta función:
+Cinco configuraciones afectan directamente esta función:
 
 - **Leer automáticamente los mensajes entrantes del chat en vivo:** cuando está activado, NVDA lee los mensajes nuevos en voz alta de inmediato — la misma función que el comando R, pero guardada como preferencia predeterminada.
+- **Perfil de voz:** lee los mensajes entrantes del chat en vivo con los ajustes de voz de uno de tus perfiles de configuración de NVDA, por ejemplo con un sintetizador distinto. Solo está disponible cuando la lectura automática está activada. Detalles abajo.
+- **Sonidos de alerta para el chat en vivo:** reproduce un sonido cuando llega un Super Chat, un Super Sticker o un nuevo miembro. Funciona tanto si la lectura automática está activada como si no. Detalles abajo.
 - **Intervalo de actualización del chat en vivo:** con qué frecuencia (en segundos) el complemento revisa si hay mensajes nuevos. El valor predeterminado es 5 segundos.
-- **Límite del historial de mensajes:** el número máximo de mensajes almacenados en memoria durante una sesión. La ventana de chat en vivo solo muestra los mensajes más recientes hasta este límite (predeterminado: 5,000). El complemento conserva todos los mensajes en segundo plano para exportación, hasta un máximo de 200,000, para evitar un uso excesivo de memoria.
+- **Límite del historial de mensajes:** el número máximo de mensajes almacenados en memoria durante una sesión. La ventana de chat en vivo solo muestra los mensajes más recientes hasta este límite (predeterminado: 50,000, hasta 200,000). El complemento conserva todos los mensajes en segundo plano para exportación, hasta un máximo de 200,000, para evitar un uso excesivo de memoria.
 
 Cuando una transmisión termina — o el complemento detecta que ha terminado — aparecerá automáticamente un diálogo preguntando si deseas exportar todos los mensajes recopilados. Presiona Sí para guardar el historial del chat como archivo.
+
+##### Perfil de voz
+
+La opción Perfil de voz permite que el chat en vivo se lea con una voz distinta de la que NVDA usa para todo lo demás, por ejemplo con un sintetizador diferente como SAPI 5. Para usarla, crea un perfil en NVDA (menú NVDA -> Perfiles de configuración...) con el sintetizador y los ajustes de voz que quieras para el chat, y luego elige ese perfil en la configuración de YoutubePlus. El perfil solo se usa como fuente de ajustes de voz: nunca se activa, y todo lo demás que dice NVDA conserva tu voz normal. Elige "(Ninguno, mantener la voz actual)" para desactivar esta opción.
+
+El chat lo lee un sintetizador independiente que se ejecuta junto a NVDA, como un contenido multimedia que suena en segundo plano. Pulsar teclas, moverte por la pantalla o cualquier cosa que diga NVDA no lo pausa, interrumpe ni cancela, y ambas voces pueden oírse al mismo tiempo, así que elige una voz claramente distinta para el chat. Presiona R en la capa de YoutubePlus para detenerlo de inmediato.
+
+Los mensajes se leen uno tras otro. En transmisiones donde el chat llega más rápido de lo que se puede leer, solo se leen los mensajes en espera más recientes (los 20 mensajes ordinarios más recientes); todos los mensajes permanecen en la ventana del chat en vivo y en el chat exportado. Los Super Chats, Super Stickers y nuevos miembros se leen antes que los mensajes ordinarios y se conservan cuando se omiten otros. Si el modo de voz de NVDA está en desactivado, pitidos o bajo demanda, el chat no se lee en voz alta (sigue apareciendo en la ventana del chat en vivo y en una línea braille).
+
+##### Sonidos de alerta
+
+Los eventos de Super Chat, Super Sticker y Nuevo miembro (alguien que se une como miembro del canal) pueden reproducir cada uno su propio sonido al llegar. Elige cuáles en la configuración. Los sonidos son los archivos `superchat.wav`, `supersticker.wav` y `membership.wav` de la carpeta `sounds` del complemento; si falta un archivo, se reproduce un pitido en su lugar. Las alertas suenan tanto si la lectura automática está activada como si no, de modo que puedes oír las alertas sin escuchar cada mensaje. Cuando varios eventos del mismo tipo llegan juntos, el sonido se reproduce una sola vez.
+
+Estos eventos aparecen en la ventana del chat en vivo como los demás mensajes, con la etiqueta *Super Chat*, *Super Sticker* o *Nuevo miembro*, y se incluyen en el chat exportado.
+
+Cuando la lectura automática está **desactivada**, el mensaje que provocó una alerta se lee en voz alta justo después del sonido, con el perfil de voz si elegiste uno, de modo que una alerta nunca sea un sonido misterioso. Cuando la lectura automática está activada, todos los mensajes ya se leen, así que no se añade nada.
+
+##### Problemas conocidos
+
+- El perfil de voz inicia un segundo sintetizador junto al propio de NVDA. Si no se puede iniciar, oirás un mensaje y el chat se leerá con la voz actual. Es posible que algunos sintetizadores no admitan ejecutar una segunda instancia.
+- No se recomienda usar el mismo controlador de sintetizador para NVDA y para la voz del chat (por ejemplo, Vocalizer para ambos). Algunos controladores comparten su motor entre instancias, y en transmisiones con un chat muy rápido las dos voces pueden interferir entre sí: la voz del chat puede quedarse en silencio, o la propia voz de NVDA puede verse afectada. El complemento intenta reiniciar la voz del chat por sí solo. Si sigue en silencio, presiona R dos veces (desactivar y volver a activar); si la voz de NVDA se ve afectada, reinicia NVDA. Elegir un sintetizador distinto para el perfil del chat evita este problema.
+- Las transmisiones con un chat muy rápido no se han probado a fondo. Si NVDA deja de responder en una transmisión así, desactiva el perfil de voz, o desactiva la lectura automática y lee los mensajes en la ventana del chat en vivo.
 
 #### Comentarios / repetición del chat en vivo
 
@@ -354,16 +384,20 @@ Accede a la configuración a través de `NVDA -> Preferencias -> Configuración.
 - **Elementos que obtener:** Cuántos elementos obtener por tipo de contenido al explorar un canal, y para las actualizaciones del feed de suscripciones. Predeterminado: 20.
 - **Tipos de contenido predeterminados:** Elige qué tipos de contenido obtener para los canales recién suscritos: Videos, Shorts, y/o En vivo.
 - **Intervalo de actualización en segundo plano:** Con qué frecuencia el complemento revisa si hay contenido nuevo de los canales suscritos. Se puede desactivar o configurar de 15 minutos a 24 horas. El complemento también se actualiza automáticamente en cada inicio de NVDA de forma predeterminada.
+- **Preguntar qué categoría usar al añadir un video a favoritos o a la lista de seguimiento:** Cuando está activado (el valor predeterminado), al añadir un video a Videos favoritos o a la Lista de seguimiento se pregunta la categoría si tienes categorías. La opción **No volver a preguntar** del diálogo desactiva esta casilla.
 - **Leer automáticamente los mensajes entrantes del chat en vivo:** cuando está activado, NVDA lee los mensajes de chat nuevos en voz alta a medida que llegan.
+- **Perfil de voz:** Elige uno de tus perfiles de configuración de NVDA para leer los mensajes entrantes del chat en vivo. Solo los mensajes del chat en vivo usan los ajustes de voz de ese perfil (sintetizador, voz, velocidad, tono, volumen); todo lo demás que dice NVDA conserva tu voz normal, y el perfil nunca se activa globalmente. El chat lo lee un sintetizador independiente, por lo que el perfil puede usar un sintetizador distinto del de NVDA, y pulsar teclas o cualquier cosa que diga NVDA no lo interrumpe. Elige "(Ninguno, mantener la voz actual)" para desactivar esta opción. Solo está disponible cuando la lectura automática está activada. También se usa para leer el mensaje de una alerta sonora cuando la lectura automática está desactivada.
+- **Sonidos de alerta para el chat en vivo:** Elige qué eventos del chat en vivo reproducen un sonido al llegar: Super Chat, Super Sticker y Nuevo miembro. Funciona tanto si la lectura automática está activada como si no. Cuando la lectura automática está desactivada, el mensaje que provocó la alerta se lee en voz alta después del sonido.
 - **Intervalo de actualización del chat en vivo:** Con qué frecuencia (en segundos) el complemento revisa si hay mensajes nuevos. Predeterminado: 5 segundos.
-- **Límite del historial de mensajes:** Número máximo de mensajes de chat almacenados en memoria durante una sesión.
+- **Límite del historial de mensajes:** Número máximo de mensajes de chat almacenados en memoria durante una sesión. Predeterminado: 50,000; hasta 200,000.
 - **Formato de subtítulos predeterminado:** Formato de archivo de subtítulos para las descargas: SRT, VTT, TTML, o TXT (texto plano sin marcas de tiempo)
 - **Opciones de calidad y formato de descarga (Alt+D):** Una sección plegable (contraída de forma predeterminada — presiona Alt+D en cualquier parte de la página de Configuración, o actívala directamente, para expandirla/contraerla) que contiene:
   - *Calidad de video preferida:* La mejor disponible, o un límite de resolución desde 2160p hasta 360p.
   - *Contenedor de video preferido:* MP4, MKV o WebM.
   - *Calidad de audio preferida (al convertir):* La mejor disponible, o una tasa de bits desde 320 hasta 96 kbps. Solo aplica cuando el formato de audio de abajo no es "Mejor disponible."
   - *Formato de audio preferido:* Mejor disponible (sin conversión, la opción predeterminada — descarga el formato que YouTube ya ofrece, sin necesitar FFmpeg), o convertir a MP3, WAV, M4A/AAC, FLAC, Opus o Vorbis (OGG) — cualquiera de estas conversiones requiere FFmpeg, igual que las descargas de video.
-- **Método de cookies (experimental):** Selecciona el navegador en el que tienes la sesión iniciada en YouTube. El complemento extraerá las cookies de ese navegador para autenticar las solicitudes, lo que puede ayudar a resolver el error "Inicia sesión para confirmar que no eres un robot". Ten en cuenta que esta función es experimental y los resultados varían según el navegador y la configuración del sistema.
+- **Método de cookies (experimental):** Elige de dónde toma las cookies el complemento, lo que puede resolver el error "Inicia sesión para confirmar que no eres un robot" y te permite acceder a videos que requieren tu cuenta (por ejemplo, tus propios videos privados). Opciones: *No usar cookies* (predeterminado), *Firefox (todos los contenedores)* y *Firefox (solo cookies fuera de contenedores)*. Usa la última si tienes varios contenedores de Firefox con cookies de YouTube y el inicio de sesión falla. Solo se ofrece Firefox porque las cookies de los navegadores basados en Chrome no se pueden leer de forma fiable. Inicia sesión en YouTube en Firefox primero.
+  - **Verificar cookies:** Comprueba el método seleccionado sin guardarlo: informa cuántas cookies se encontraron, si hay cookies de inicio de sesión de YouTube y cualquier mensaje de yt-dlp. Presiona Aplicar para usar el método.
 - **Ruta de la carpeta predeterminada de descarga y exportación:** La carpeta de destino para los videos/audio descargados y el chat exportado.
 - **Crear copia de seguridad de los datos ahora:** Respalda manualmente todos los datos del perfil activo. El complemento también realiza una copia de seguridad diaria automática en segundo plano.
 - **Restaurar datos desde una copia de seguridad:** Muestra una lista de las copias de seguridad disponibles (hasta los últimos 5 días) para que puedas elegir desde qué fecha restaurar.
@@ -375,6 +409,8 @@ Este complemento depende de dos bibliotecas principales: [pytchat](https://pypi.
 ### Sobre yt-dlp
 
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) es una de las herramientas de código abierto más poderosas para descargar video y audio de sitios web de todo el mundo — soportando más de 1,000 sitios, no solo YouTube. Es gratuito, de código abierto, y mantenido activamente por una comunidad global, sin anuncios ni malware a diferencia de muchas herramientas de descarga basadas en navegador.
+
+YouTube ahora requiere un entorno de ejecución de JavaScript y el componente yt-dlp-ejs para preparar los formatos de descarga de video y audio. El complemento incluye ambos (el entorno QuickJS y yt-dlp-ejs) y los usa para las descargas. Los comandos que solo leen detalles (información del video, comentarios, capítulos) omiten este paso, lo que los mantiene rápidos.
 
 Dicho esto, ten en cuenta las siguientes pautas de uso:
 
