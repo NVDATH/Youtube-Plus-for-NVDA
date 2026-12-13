@@ -1,3 +1,10 @@
+## 2026.12.12
+
+### Dependencies
+
+* Updated yt-dlp to 2026.12.12.
+* Updateed yt-dlp-ejs to 0.9.0.
+
 ## 2026.12.07
 
 ### New Features and Improvements
